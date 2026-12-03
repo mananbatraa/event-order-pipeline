@@ -67,3 +67,36 @@ func TestFakeGatewayHonoursContext(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestFakeGatewayVoid(t *testing.T) {
+	g := NewFakeGateway(0, 0, 0)
+	ctx := context.Background()
+
+	// Void before the charge: the late charge is declined.
+	if c, err := g.Void(ctx, "early"); err != nil || c.Ref != "" {
+		t.Fatalf("void unknown key: %+v %v", c, err)
+	}
+	var d *DeclinedError
+	if _, err := g.Charge(ctx, ChargeRequest{IdempotencyKey: "early", AmountCents: 100, Token: TokenOK}); !errors.As(err, &d) || d.Reason != ReasonVoided {
+		t.Fatalf("charge after void: %v", err)
+	}
+
+	// Void after the charge: the capture is reported so it can be refunded.
+	ref, err := g.Charge(ctx, ChargeRequest{IdempotencyKey: "late", AmountCents: 250, Token: TokenOK})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := g.Void(ctx, "late"); err != nil || c.Ref != ref || c.AmountCents != 250 {
+		t.Fatalf("void captured charge = %+v %v, want ref %s", c, err, ref)
+	}
+
+	// Voiding a declined charge reports nothing to refund.
+	_, _ = g.Charge(ctx, ChargeRequest{IdempotencyKey: "declined", Token: TokenDeclined})
+	if c, err := g.Void(ctx, "declined"); err != nil || c.Ref != "" {
+		t.Fatalf("void declined: %+v %v", c, err)
+	}
+
+	if _, err := NewFakeGateway(1, 0, 0).Void(ctx, "k"); !errors.Is(err, ErrGatewayUnavailable) {
+		t.Fatalf("transient void failure: %v", err)
+	}
+}

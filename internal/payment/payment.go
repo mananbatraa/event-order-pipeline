@@ -96,7 +96,7 @@ func (s *Service) charge(ctx context.Context, env messaging.Envelope, cmd messag
 	var declined *DeclinedError
 	if existing == nil {
 		ref, err = s.Gateway.Charge(ctx, ChargeRequest{
-			IdempotencyKey: "charge:" + env.OrderID.String(),
+			IdempotencyKey: chargeKey(env.OrderID),
 			AmountCents:    cmd.AmountCents,
 			Currency:       cmd.Currency,
 			Token:          cmd.PaymentToken,
@@ -106,12 +106,15 @@ func (s *Service) charge(ctx context.Context, env messaging.Envelope, cmd messag
 		}
 	}
 	_, err = inbox.Process(ctx, s.Pool, Schema, Consumer, env, func(tx pgx.Tx) error {
-		if existing != nil {
+		// Re-read under the lock: a refund may have voided the order while
+		// the gateway call was in flight.
+		p, err := s.find(ctx, tx, env.OrderID, true)
+		if err != nil {
+			return err
+		}
+		if p != nil {
 			// Already settled for this order: repeat the recorded outcome.
-			if existing.status == "declined" {
-				return reply(ctx, tx, env, messaging.EvtPaymentFailed, messaging.PaymentFailed{Reason: existing.decline})
-			}
-			return reply(ctx, tx, env, messaging.EvtPaymentSucceeded, messaging.PaymentSucceeded{PaymentID: existing.id, GatewayRef: existing.ref, AmountCents: existing.amount})
+			return replyRecorded(ctx, tx, env, p)
 		}
 		id := uuid.New()
 		if declined != nil {
@@ -130,13 +133,41 @@ func (s *Service) charge(ctx context.Context, env messaging.Envelope, cmd messag
 	return err
 }
 
+// replyRecorded answers a charge with the outcome already stored for the
+// order.
+func replyRecorded(ctx context.Context, tx pgx.Tx, env messaging.Envelope, p *record) error {
+	switch p.status {
+	case "declined":
+		return reply(ctx, tx, env, messaging.EvtPaymentFailed, messaging.PaymentFailed{Reason: "payment declined: " + p.decline})
+	case "voided":
+		return reply(ctx, tx, env, messaging.EvtPaymentFailed, messaging.PaymentFailed{Reason: ReasonOrderCancelled})
+	}
+	return reply(ctx, tx, env, messaging.EvtPaymentSucceeded, messaging.PaymentSucceeded{PaymentID: p.id, GatewayRef: p.ref, AmountCents: p.amount})
+}
+
+// refund undoes the charge. When no charge is recorded, the charge may still
+// be in flight (or parked in the DLQ), so refund voids it at the gateway and
+// leaves a 'voided' tombstone: a late charge command is then declined by
+// both the gateway and this service. If the gateway reports that the charge
+// did capture, that money is refunded too.
 func (s *Service) refund(ctx context.Context, env messaging.Envelope) error {
 	existing, err := s.find(ctx, s.Pool, env.OrderID, false)
 	if err != nil {
 		return err
 	}
-	if existing != nil && existing.status == "captured" {
-		if err := s.Gateway.Refund(ctx, "refund:"+env.OrderID.String(), existing.ref, existing.amount); err != nil {
+	var orphan Capture // captured at the gateway but never recorded here
+	switch {
+	case existing == nil:
+		if orphan, err = s.Gateway.Void(ctx, chargeKey(env.OrderID)); err != nil {
+			return err
+		}
+		if orphan.Ref != "" {
+			if err := s.Gateway.Refund(ctx, refundKey(env.OrderID), orphan.Ref, orphan.AmountCents); err != nil {
+				return err
+			}
+		}
+	case existing.status == "captured":
+		if err := s.Gateway.Refund(ctx, refundKey(env.OrderID), existing.ref, existing.amount); err != nil {
 			return err
 		}
 	}
@@ -145,10 +176,26 @@ func (s *Service) refund(ctx context.Context, env messaging.Envelope) error {
 		if err != nil {
 			return err
 		}
-		if p == nil || p.status == "declined" {
-			return reply(ctx, tx, env, messaging.EvtPaymentRefunded, messaging.PaymentRefunded{Refunded: false})
+		if p == nil {
+			status, ref := "voided", any(nil)
+			if orphan.Ref != "" {
+				status, ref = "refunded", orphan.Ref
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO payments.payments (id, order_id, amount_cents, currency, status, gateway_ref)
+				VALUES ($1, $2, $3, '', $4, $5)`, uuid.New(), env.OrderID, orphan.AmountCents, status, ref); err != nil {
+				return err
+			}
+			return reply(ctx, tx, env, messaging.EvtPaymentRefunded, messaging.PaymentRefunded{Refunded: orphan.Ref != "", AmountCents: orphan.AmountCents})
 		}
-		if p.status == "captured" {
+		switch p.status {
+		case "declined", "voided":
+			return reply(ctx, tx, env, messaging.EvtPaymentRefunded, messaging.PaymentRefunded{Refunded: false})
+		case "captured":
+			if existing == nil || existing.status != "captured" {
+				// Captured after our first read (a charge raced this
+				// refund): refund that capture on the next attempt.
+				return errors.New("payment captured during refund; retrying")
+			}
 			if _, err := tx.Exec(ctx, "UPDATE payments.payments SET status = 'refunded', updated_at = now() WHERE id = $1", p.id); err != nil {
 				return err
 			}
@@ -157,6 +204,13 @@ func (s *Service) refund(ctx context.Context, env messaging.Envelope) error {
 	})
 	return err
 }
+
+// ReasonOrderCancelled is the failure reason of a charge that arrives after
+// the saga already gave up on the order.
+const ReasonOrderCancelled = "order cancelled before payment"
+
+func chargeKey(orderID uuid.UUID) string { return "charge:" + orderID.String() }
+func refundKey(orderID uuid.UUID) string { return "refund:" + orderID.String() }
 
 func reply(ctx context.Context, tx pgx.Tx, cause messaging.Envelope, typ string, data any) error {
 	env, err := cause.Reply(typ, data)

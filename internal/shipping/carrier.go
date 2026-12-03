@@ -28,9 +28,16 @@ type Booking struct {
 	TrackingNumber string
 }
 
+// ErrBookingCancelled means the booking key was cancelled before it was
+// booked: a business outcome, not retried.
+var ErrBookingCancelled = errors.New("booking cancelled")
+
 // Carrier books shipments. Book must be idempotent on key.
 type Carrier interface {
 	Book(ctx context.Context, key, country string, units int) (Booking, error)
+	// Cancel cancels the booking with key, returning whether one existed.
+	// Either way, a later Book with key fails with ErrBookingCancelled.
+	Cancel(ctx context.Context, key string) (cancelled bool, err error)
 }
 
 // FakeCarrier simulates a carrier aggregator.
@@ -39,6 +46,7 @@ type FakeCarrier struct {
 	failureRate   float64
 	unserviceable []string
 	bookings      map[string]Booking
+	cancelled     map[string]bool // key -> whether a booking existed
 	rnd           func() float64
 }
 
@@ -49,7 +57,7 @@ func NewFakeCarrier(failureRate float64, unserviceable []string) *FakeCarrier {
 	for i, c := range unserviceable {
 		up[i] = strings.ToUpper(c)
 	}
-	return &FakeCarrier{failureRate: failureRate, unserviceable: up, bookings: map[string]Booking{}, rnd: rand.Float64} //nolint:gosec // simulation only
+	return &FakeCarrier{failureRate: failureRate, unserviceable: up, bookings: map[string]Booking{}, cancelled: map[string]bool{}, rnd: rand.Float64} //nolint:gosec // simulation only
 }
 
 // SetFailureRate changes the transient failure probability.
@@ -66,6 +74,9 @@ func (c *FakeCarrier) Book(ctx context.Context, key, country string, units int) 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, ok := c.cancelled[key]; ok {
+		return Booking{}, ErrBookingCancelled
+	}
 	if b, ok := c.bookings[key]; ok {
 		return b, nil
 	}
@@ -82,4 +93,23 @@ func (c *FakeCarrier) Book(ctx context.Context, key, country string, units int) 
 	b := Booking{Carrier: carrier, TrackingNumber: "TRK" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", "")[:12])}
 	c.bookings[key] = b
 	return b, nil
+}
+
+// Cancel implements Carrier.
+func (c *FakeCarrier) Cancel(ctx context.Context, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if booked, ok := c.cancelled[key]; ok {
+		return booked, nil // idempotent
+	}
+	if c.rnd() < c.failureRate {
+		return false, ErrCarrierUnavailable
+	}
+	_, booked := c.bookings[key]
+	delete(c.bookings, key)
+	c.cancelled[key] = booked
+	return booked, nil
 }

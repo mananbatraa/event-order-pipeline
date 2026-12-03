@@ -33,7 +33,22 @@ var ErrGatewayUnavailable = errors.New("payment gateway unavailable")
 type Gateway interface {
 	Charge(ctx context.Context, req ChargeRequest) (ref string, err error)
 	Refund(ctx context.Context, idempotencyKey, ref string, amountCents int64) error
+	// Void cancels the charge with the given idempotency key, like
+	// cancelling a payment intent. If it was never made, any later Charge
+	// with that key is declined, so a charge still in flight cannot capture
+	// money for an order that was already given up on. If it was already
+	// captured, Void returns the capture (Ref != "") and the caller refunds.
+	Void(ctx context.Context, chargeKey string) (Capture, error)
 }
+
+// Capture identifies captured money.
+type Capture struct {
+	Ref         string
+	AmountCents int64
+}
+
+// ReasonVoided is the decline reason of a charge attempted after a void.
+const ReasonVoided = "voided"
 
 // Test tokens understood by FakeGateway.
 const (
@@ -57,8 +72,9 @@ type FakeGateway struct {
 }
 
 type chargeResult struct {
-	ref string
-	err error
+	ref    string
+	amount int64
+	err    error
 }
 
 // NewFakeGateway returns a gateway failing transiently with probability
@@ -131,7 +147,7 @@ func (g *FakeGateway) Charge(ctx context.Context, req ChargeRequest) (string, er
 	case g.limitCents > 0 && req.AmountCents > g.limitCents:
 		res.err = &DeclinedError{Reason: fmt.Sprintf("amount_over_limit (%d > %d)", req.AmountCents, g.limitCents)}
 	default:
-		res.ref = "ch_" + uuid.NewString()[:13]
+		res.ref, res.amount = "ch_"+uuid.NewString()[:13], req.AmountCents
 	}
 	g.charges[req.IdempotencyKey] = res
 	return res.ref, res.err
@@ -153,4 +169,25 @@ func (g *FakeGateway) Refund(ctx context.Context, idempotencyKey, _ string, _ in
 	}
 	g.refunds[idempotencyKey] = true
 	return nil
+}
+
+// Void implements Gateway.
+func (g *FakeGateway) Void(ctx context.Context, chargeKey string) (Capture, error) {
+	if err := g.wait(ctx); err != nil {
+		return Capture{}, err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls++
+	if res, ok := g.charges[chargeKey]; ok {
+		if res.err == nil {
+			return Capture{Ref: res.ref, AmountCents: res.amount}, nil
+		}
+		return Capture{}, nil // declined or already voided
+	}
+	if g.rnd() < g.failureRate {
+		return Capture{}, ErrGatewayUnavailable
+	}
+	g.charges[chargeKey] = chargeResult{err: &DeclinedError{Reason: ReasonVoided}}
+	return Capture{}, nil
 }

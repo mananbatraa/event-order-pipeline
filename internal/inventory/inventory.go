@@ -33,6 +33,7 @@ var Subjects = []string{"cmd.inventory.>"}
 const (
 	ReasonInsufficientStock = "insufficient_stock"
 	ReasonUnknownSKU        = "unknown_sku"
+	ReasonOrderCancelled    = "order_cancelled"
 )
 
 // Service handles inventory commands.
@@ -66,8 +67,13 @@ func (s *Service) reserve(ctx context.Context, tx pgx.Tx, env messaging.Envelope
 	err := tx.QueryRow(ctx, "SELECT status, COALESCE(reason, '') FROM inventory.reservations WHERE order_id = $1", env.OrderID).Scan(&status, &reason)
 	switch {
 	case err == nil:
-		if status == "rejected" {
+		switch status {
+		case "rejected":
 			return reply(ctx, tx, env, messaging.EvtInventoryRejected, messaging.InventoryRejected{Reason: reason})
+		case "released":
+			// The saga already gave up on this order (this command arrived
+			// late): never hold stock for it.
+			return reply(ctx, tx, env, messaging.EvtInventoryRejected, messaging.InventoryRejected{Reason: ReasonOrderCancelled})
 		}
 		return reply(ctx, tx, env, messaging.EvtInventoryReserved, messaging.InventoryReserved(cmd))
 	case !errors.Is(err, pgx.ErrNoRows):
@@ -135,8 +141,16 @@ func (s *Service) release(ctx context.Context, tx pgx.Tx, env messaging.Envelope
 	var status string
 	var raw []byte
 	err := tx.QueryRow(ctx, "SELECT status, items FROM inventory.reservations WHERE order_id = $1 FOR UPDATE", env.OrderID).Scan(&status, &raw)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && status != "reserved") {
-		// Nothing held: still confirm so the saga can finish compensating.
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Nothing held yet: leave a tombstone so a late reserve for this
+		// order is refused, and confirm so the saga can finish compensating.
+		if _, err := tx.Exec(ctx, "INSERT INTO inventory.reservations (order_id, status, items, reason) VALUES ($1, 'released', '[]', $2)",
+			env.OrderID, "released before reservation"); err != nil {
+			return err
+		}
+		return reply(ctx, tx, env, messaging.EvtInventoryReleased, messaging.InventoryReleased{Released: false})
+	}
+	if err == nil && status != "reserved" {
 		return reply(ctx, tx, env, messaging.EvtInventoryReleased, messaging.InventoryReleased{Released: false})
 	}
 	if err != nil {
