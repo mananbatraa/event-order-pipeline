@@ -33,6 +33,8 @@ type Order struct {
 	Version              int            `json:"version"`
 	CreatedAt            time.Time      `json:"created_at"`
 	UpdatedAt            time.Time      `json:"updated_at"`
+	DeadlineAt           *time.Time     `json:"deadline_at,omitempty"` // nil once terminal
+	Timeouts             int            `json:"timeouts"`              // deadlines that passed
 	Items                []Item         `json:"items"`
 	History              []HistoryEntry `json:"history,omitempty"`
 }

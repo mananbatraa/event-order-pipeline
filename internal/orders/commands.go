@@ -24,6 +24,8 @@ func BuildCommands(o *Order, cmds []saga.Command, cause messaging.Envelope) ([]m
 			data = messaging.ReleaseInventory{Reason: o.FailureReason}
 		case saga.SendRefund:
 			data = messaging.RefundPayment{Reason: o.FailureReason}
+		case saga.SendCancel:
+			data = messaging.CancelShipment{Reason: o.FailureReason}
 		case saga.EmitComplete, saga.EmitCancel:
 			data = messaging.OrderFinished{Status: string(o.Status), Reason: o.FailureReason}
 		default:

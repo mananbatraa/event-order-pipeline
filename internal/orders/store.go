@@ -19,17 +19,18 @@ import (
 const Schema = "orders"
 
 const orderColumns = `id, customer_id, status, total_cents, currency, ship_country, payment_token,
-	COALESCE(failure_reason, ''), pending_compensations, version, created_at, updated_at`
+	COALESCE(failure_reason, ''), pending_compensations, version, created_at, updated_at, deadline_at, timeouts`
 
 // Store persists orders.
 type Store struct {
-	Pool *pgxpool.Pool
+	Pool      *pgxpool.Pool
+	Deadlines Deadlines
 }
 
 func scanOrder(row pgx.Row) (*Order, error) {
 	var o Order
 	err := row.Scan(&o.ID, &o.CustomerID, &o.Status, &o.TotalCents, &o.Currency, &o.ShipCountry, &o.PaymentToken,
-		&o.FailureReason, &o.PendingCompensations, &o.Version, &o.CreatedAt, &o.UpdatedAt)
+		&o.FailureReason, &o.PendingCompensations, &o.Version, &o.CreatedAt, &o.UpdatedAt, &o.DeadlineAt, &o.Timeouts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -81,9 +82,10 @@ func (s *Store) PlaceOrder(ctx context.Context, req PlaceOrderRequest, idemKey s
 		}
 		start := saga.Start()
 		if _, err := tx.Exec(ctx, `INSERT INTO orders.orders
-			(id, customer_id, status, total_cents, currency, ship_country, payment_token, idempotency_key, request_hash)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-			id, req.CustomerID, start.Next.Status, req.Total(), req.Currency, req.ShipCountry, req.PaymentToken, key, rh); err != nil {
+			(id, customer_id, status, total_cents, currency, ship_country, payment_token, idempotency_key, request_hash, deadline_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			id, req.CustomerID, start.Next.Status, req.Total(), req.Currency, req.ShipCountry, req.PaymentToken, key, rh,
+			s.Deadlines.deadline(start.Next.Status)); err != nil {
 			return err
 		}
 		for _, it := range req.Items {
