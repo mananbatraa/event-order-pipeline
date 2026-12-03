@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order Pipeline</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Order Pipeline</h1>
+  <span id="conn" class="pill">connecting…</span>
+</header>
+<main>
+  <section class="stats" id="stats" aria-label="Order counts by status"></section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Simulate</h2>
+    </div>
+    <div class="controls">
+      <button data-scenario="happy">Happy order</button>
+      <button data-scenario="declined">Card declined</button>
+      <button data-scenario="stock">Out of stock</button>
+      <button data-scenario="shipping">Unshippable (AQ)</button>
+      <button data-scenario="gateway">Gateway down → DLQ</button>
+      <button data-scenario="burst">Burst of 20</button>
+      <label class="chaos">Payment gateway failure rate
+        <input id="failure" type="range" min="0" max="1" step="0.05" value="0">
+        <output id="failure-out">0%</output>
+      </label>
+    </div>
+    <p id="toast" class="toast" role="status"></p>
+  </section>
+
+  <div class="grid">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Orders</h2>
+        <select id="status-filter" aria-label="Filter by status">
+          <option value="">All statuses</option>
+        </select>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Order</th><th>Status</th><th>Total</th><th>Ship</th><th>Updated</th></tr></thead>
+          <tbody id="orders"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" id="detail">
+      <div class="panel-head"><h2>Order timeline</h2></div>
+      <p class="muted">Select an order to see every saga step.</p>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Dead-letter queue</h2>
+      <select id="dlq-filter" aria-label="Filter dead letters">
+        <option value="pending">Pending</option>
+        <option value="">All</option>
+        <option value="replayed">Replayed</option>
+        <option value="discarded">Discarded</option>
+      </select>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>#</th><th>Consumer</th><th>Subject</th><th>Attempts</th><th>Error</th><th>Status</th><th></th></tr></thead>
+        <tbody id="dlq"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
