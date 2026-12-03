@@ -65,8 +65,9 @@ type Runner struct {
 	MaxAckPending  int
 	Logger         *slog.Logger
 
-	// OnOutcome, if set, is called after each message is settled.
-	OnOutcome func(subject string, o Outcome)
+	// OnOutcome, if set, is called after each delivery is settled, with the
+	// time spent on it.
+	OnOutcome func(subject string, o Outcome, d time.Duration)
 }
 
 func (r *Runner) defaults() {
@@ -130,6 +131,7 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg) {
+	start := time.Now()
 	attempt := 1
 	var streamSeq uint64
 	if md, err := msg.Metadata(); err == nil {
@@ -140,7 +142,7 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg
 
 	env, err := messaging.Decode(msg.Data())
 	if err != nil {
-		r.deadLetter(ctx, log, msg, attempt, streamSeq, err)
+		r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
 		return
 	}
 	log = log.With("message_id", env.ID, "order_id", env.OrderID)
@@ -154,19 +156,19 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg
 		if ackErr := msg.Ack(); ackErr != nil {
 			log.Warn("ack failed; message will be redelivered", "err", ackErr)
 		}
-		r.outcome(msg.Subject(), Acked)
+		r.outcome(msg.Subject(), Acked, start)
 	case ctx.Err() != nil:
 		// Shutting down: let the message be redelivered promptly elsewhere.
 		_ = msg.Nak()
 	case IsPermanent(err) || attempt >= r.MaxAttempts:
-		r.deadLetter(ctx, log, msg, attempt, streamSeq, err)
+		r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
 	default:
 		delay := r.Backoff.Delay(attempt)
 		log.Warn("handler failed; retrying", "err", err, "retry_in", delay.String())
 		if nakErr := msg.NakWithDelay(delay); nakErr != nil {
 			log.Warn("nak failed", "err", nakErr)
 		}
-		r.outcome(msg.Subject(), Retried)
+		r.outcome(msg.Subject(), Retried, start)
 	}
 }
 
@@ -184,7 +186,7 @@ func (r *Runner) safeHandle(ctx context.Context, env messaging.Envelope) (err er
 // deadLetter publishes the original message to dlq.<name> with failure
 // headers, then acks the original. If the DLQ publish fails the original is
 // nak'd instead, so nothing is lost.
-func (r *Runner) deadLetter(ctx context.Context, log *slog.Logger, msg jetstream.Msg, attempt int, streamSeq uint64, cause error) {
+func (r *Runner) deadLetter(ctx context.Context, log *slog.Logger, msg jetstream.Msg, attempt int, streamSeq uint64, cause error, start time.Time) {
 	dlq := nats.NewMsg(messaging.DLQSubjectPrefix + r.Name)
 	dlq.Data = msg.Data()
 	for k, vs := range msg.Headers() {
@@ -213,18 +215,18 @@ func (r *Runner) deadLetter(ctx context.Context, log *slog.Logger, msg jetstream
 	if _, err := r.JS.PublishMsg(pctx, dlq, jetstream.WithMsgID(dedupID)); err != nil {
 		log.Error("dead-letter publish failed; will retry", "err", err)
 		_ = msg.NakWithDelay(r.Backoff.Delay(attempt))
-		r.outcome(msg.Subject(), Retried)
+		r.outcome(msg.Subject(), Retried, start)
 		return
 	}
 	log.Error("message dead-lettered", "err", cause)
 	if err := msg.Ack(); err != nil {
 		log.Warn("ack after dead-letter failed", "err", err)
 	}
-	r.outcome(msg.Subject(), DeadLettered)
+	r.outcome(msg.Subject(), DeadLettered, start)
 }
 
-func (r *Runner) outcome(subject string, o Outcome) {
+func (r *Runner) outcome(subject string, o Outcome, start time.Time) {
 	if r.OnOutcome != nil {
-		r.OnOutcome(subject, o)
+		r.OnOutcome(subject, o, time.Since(start))
 	}
 }

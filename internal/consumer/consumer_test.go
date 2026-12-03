@@ -31,7 +31,7 @@ func newHarness(t *testing.T, maxAttempts int, h consumer.Handler) *harness {
 	r := &consumer.Runner{
 		JS: ns.JS, Name: "test", FilterSubjects: []string{"cmd.test.>"}, Handler: h, MaxAttempts: maxAttempts,
 		Backoff: consumer.Backoff{Base: 10 * time.Millisecond, Max: 40 * time.Millisecond}, HandlerTimeout: time.Second,
-		OnOutcome: func(_ string, o consumer.Outcome) {
+		OnOutcome: func(_ string, o consumer.Outcome, _ time.Duration) {
 			hs.mu.Lock()
 			hs.out = append(hs.out, o)
 			hs.mu.Unlock()
