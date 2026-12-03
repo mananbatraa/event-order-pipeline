@@ -8,6 +8,12 @@
 //	   | inventory.rejected            | payment.failed               | shipping.failed
 //	   v                               v                              v
 //	CANCELLED <--all confirmed-- COMPENSATING {release} / {refund, release}
+//
+// Every non-terminal state also has a deadline. When it passes, the timeout
+// scanner applies a Timeout event: a forward step gives up and compensates
+// everything that may have happened (a late reply could still be in flight,
+// so the compensations cover the step being waited for too), and a stuck
+// COMPENSATING state re-sends its outstanding compensations.
 package saga
 
 import (
@@ -46,6 +52,7 @@ type Compensation string
 const (
 	ReleaseInventory Compensation = "release_inventory"
 	RefundPayment    Compensation = "refund_payment"
+	CancelShipment   Compensation = "cancel_shipment"
 )
 
 // Command is a step the orchestrator must send.
@@ -58,6 +65,7 @@ const (
 	SendShip     Command = messaging.CmdScheduleShipment
 	SendRelease  Command = messaging.CmdReleaseInventory
 	SendRefund   Command = messaging.CmdRefundPayment
+	SendCancel   Command = messaging.CmdCancelShipment
 	EmitComplete Command = messaging.EvtOrderCompleted
 	EmitCancel   Command = messaging.EvtOrderCancelled
 )
@@ -84,6 +92,30 @@ type Decision struct {
 	// orchestrator records it in history and changes nothing.
 	Ignored bool
 	Why     string // why the event was ignored
+	// Retry is true when a timeout re-sends outstanding compensations
+	// without changing state.
+	Retry bool
+}
+
+// Timeout is the event type the timeout scanner applies when an order's
+// deadline passes. It is not a broker subject: the scanner applies it
+// directly in the order service's database.
+const Timeout = "saga.timeout"
+
+// compensate maps each compensation to the command that performs it.
+var compensate = map[Compensation]Command{
+	ReleaseInventory: SendRelease,
+	RefundPayment:    SendRefund,
+	CancelShipment:   SendCancel,
+}
+
+// startCompensating moves to COMPENSATING with the given undo steps.
+func startCompensating(reason string, steps ...Compensation) Decision {
+	cmds := make([]Command, len(steps))
+	for i, c := range steps {
+		cmds[i] = compensate[c]
+	}
+	return Decision{Next: State{Status: Compensating, Pending: steps, Reason: reason}, Commands: cmds}
 }
 
 // Start is the decision for a newly placed order.
@@ -96,6 +128,9 @@ func Apply(s State, ev Event) Decision {
 	ignore := func(why string) Decision { return Decision{Next: s, Ignored: true, Why: why} }
 	if s.Status.Terminal() {
 		return ignore(fmt.Sprintf("order already %s", s.Status))
+	}
+	if ev.Type == Timeout {
+		return timeout(s)
 	}
 	switch s.Status {
 	case Pending:
@@ -110,20 +145,14 @@ func Apply(s State, ev Event) Decision {
 		case messaging.EvtPaymentSucceeded:
 			return Decision{Next: State{Status: Paid}, Commands: []Command{SendShip}}
 		case messaging.EvtPaymentFailed:
-			return Decision{
-				Next:     State{Status: Compensating, Pending: []Compensation{ReleaseInventory}, Reason: reason(ev, "payment failed")},
-				Commands: []Command{SendRelease},
-			}
+			return startCompensating(reason(ev, "payment failed"), ReleaseInventory)
 		}
 	case Paid:
 		switch ev.Type {
 		case messaging.EvtShipmentScheduled:
 			return Decision{Next: State{Status: Completed}, Commands: []Command{EmitComplete}}
 		case messaging.EvtShipmentFailed:
-			return Decision{
-				Next:     State{Status: Compensating, Pending: []Compensation{RefundPayment, ReleaseInventory}, Reason: reason(ev, "shipping failed")},
-				Commands: []Command{SendRefund, SendRelease},
-			}
+			return startCompensating(reason(ev, "shipping failed"), RefundPayment, ReleaseInventory)
 		}
 	case Compensating:
 		var done Compensation
@@ -132,6 +161,8 @@ func Apply(s State, ev Event) Decision {
 			done = ReleaseInventory
 		case messaging.EvtPaymentRefunded:
 			done = RefundPayment
+		case messaging.EvtShipmentCancelled:
+			done = CancelShipment
 		}
 		if done != "" && slices.Contains(s.Pending, done) {
 			rest := slices.DeleteFunc(slices.Clone(s.Pending), func(c Compensation) bool { return c == done })
@@ -142,6 +173,32 @@ func Apply(s State, ev Event) Decision {
 		}
 	}
 	return ignore(fmt.Sprintf("%s does not apply in %s", ev.Type, s.Status))
+}
+
+// timeout decides what an expired deadline does in state s (non-terminal).
+// A forward step's command may still be processed after the saga gives up
+// (it could be sitting in a retry backoff or the DLQ), so the compensations
+// include the step being waited for; every participant treats an undo for
+// something it never did as a tombstone that refuses the late command.
+func timeout(s State) Decision {
+	why := fmt.Sprintf("timed out in %s", s.Status)
+	switch s.Status {
+	case Pending:
+		return startCompensating(why+" waiting for inventory", ReleaseInventory)
+	case Reserved:
+		return startCompensating(why+" waiting for payment", RefundPayment, ReleaseInventory)
+	case Paid:
+		return startCompensating(why+" waiting for shipping", CancelShipment, RefundPayment, ReleaseInventory)
+	case Compensating:
+		// Compensations cannot be abandoned: re-send what is outstanding
+		// (every compensation is idempotent) and wait again.
+		cmds := make([]Command, len(s.Pending))
+		for i, c := range s.Pending {
+			cmds[i] = compensate[c]
+		}
+		return Decision{Next: State{Status: Compensating, Pending: slices.Clone(s.Pending), Reason: s.Reason}, Commands: cmds, Retry: true}
+	}
+	return Decision{Next: s, Ignored: true, Why: fmt.Sprintf("no timeout rule for %s", s.Status)}
 }
 
 func reason(ev Event, def string) string {

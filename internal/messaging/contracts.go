@@ -10,6 +10,7 @@ const (
 	CmdChargePayment    = "cmd.payment.charge"
 	CmdRefundPayment    = "cmd.payment.refund"
 	CmdScheduleShipment = "cmd.shipping.schedule"
+	CmdCancelShipment   = "cmd.shipping.cancel"
 
 	EvtOrderCreated      = "evt.order.created"
 	EvtOrderCompleted    = "evt.order.completed"
@@ -22,6 +23,7 @@ const (
 	EvtPaymentRefunded   = "evt.payment.refunded"
 	EvtShipmentScheduled = "evt.shipping.scheduled"
 	EvtShipmentFailed    = "evt.shipping.failed"
+	EvtShipmentCancelled = "evt.shipping.cancelled"
 )
 
 // OrderItem is one line of an order.
@@ -122,4 +124,16 @@ type ShipmentScheduled struct {
 // ShipmentFailed means no carrier could take the order.
 type ShipmentFailed struct {
 	Reason string `json:"reason"`
+}
+
+// CancelShipment is the compensation for ScheduleShipment, sent when the saga
+// gives up on an order after asking shipping to book it.
+type CancelShipment struct {
+	Reason string `json:"reason"`
+}
+
+// ShipmentCancelled confirms the compensation. Cancelled is false when no
+// booking existed; shipping then refuses any later booking for the order.
+type ShipmentCancelled struct {
+	Cancelled bool `json:"cancelled"`
 }
