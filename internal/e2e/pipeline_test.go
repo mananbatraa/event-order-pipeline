@@ -229,12 +229,30 @@ func TestChaos(t *testing.T) {
 		t.Skip("chaos test is slow")
 	}
 	p := start(t, options{gatewayFailureRate: 0.3, carrierFailureRate: 0.3, maxAttempts: 30, duplicateEvery: true})
-	rng := rand.New(rand.NewPCG(7, 11)) //nolint:gosec // deterministic test
+	const n = 60
+	p.placeRandom(n, 7)
+	p.checkInvariants(n)
+	// Duplicates were delivered and absorbed by the inboxes: each saga
+	// transition happened once even though every reply arrived twice.
+	dupes := p.scalar("SELECT count(*) FROM orders.order_history WHERE detail LIKE 'ignored:%'")
+	transitions := p.scalar("SELECT count(*) FROM orders.order_history WHERE detail IS NULL OR detail NOT LIKE 'ignored:%'")
+	if dupes != 0 {
+		t.Errorf("%d duplicate replies reached the state machine; the inbox should stop them", dupes)
+	}
+	if transitions < n*2 {
+		t.Errorf("only %d transitions for %d orders", transitions, n)
+	}
+}
+
+// placeRandom places n random orders concurrently (deterministic per seed)
+// and waits until every order is terminal.
+func (p *pipeline) placeRandom(n int, seed uint64) []*orders.Order {
+	p.t.Helper()
+	rng := rand.New(rand.NewPCG(seed, 11)) //nolint:gosec // deterministic test
 	skus := []string{"SKU-KEYBOARD", "SKU-MOUSE", "SKU-MONITOR", "SKU-LAPTOP", "SKU-HEADSET", "SKU-RARE"}
 	tokens := []string{payment.TokenOK, payment.TokenOK, payment.TokenOK, payment.TokenDeclined}
 	countries := []string{"US", "DE", "IN", "AQ"}
 
-	const n = 60
 	reqs := make([]orders.PlaceOrderRequest, n)
 	for i := range reqs {
 		perm := rng.Perm(len(skus))[:1+rng.IntN(3)]
@@ -252,10 +270,17 @@ func TestChaos(t *testing.T) {
 	}
 	wg.Wait()
 
-	testutil.Eventually(t, 60*time.Second, "all orders terminal", func() bool {
+	testutil.Eventually(p.t, 60*time.Second, "all orders terminal", func() bool {
 		return p.scalar("SELECT count(*) FROM orders.orders WHERE status NOT IN ('COMPLETED', 'CANCELLED')") == 0
 	})
+	return placed
+}
 
+// checkInvariants verifies, once every order is terminal, that stock is
+// conserved and that every order's participants agree with its outcome.
+func (p *pipeline) checkInvariants(n int) {
+	t := p.t
+	t.Helper()
 	completed := p.scalar("SELECT count(*) FROM orders.orders WHERE status = 'COMPLETED'")
 	cancelled := p.scalar("SELECT count(*) FROM orders.orders WHERE status = 'CANCELLED'")
 	t.Logf("completed=%d cancelled=%d gateway_calls=%d", completed, cancelled, p.gateway.Calls())
@@ -276,7 +301,8 @@ func TestChaos(t *testing.T) {
 			t.Errorf("%s: reserved column %d != live reservations %d", sku, r, held)
 		}
 	}
-	// Every completed order holds its stock and its money; no cancelled order does.
+	// Every completed order holds its stock, money and shipment; no
+	// cancelled order holds any of them.
 	checks := map[string]string{
 		"completed order without captured payment": `SELECT count(*) FROM orders.orders o WHERE status = 'COMPLETED'
 			AND NOT EXISTS (SELECT 1 FROM payments.payments p WHERE p.order_id = o.id AND p.status = 'captured')`,
@@ -284,26 +310,19 @@ func TestChaos(t *testing.T) {
 			WHERE o.status = 'CANCELLED' AND p.status = 'captured'`,
 		"cancelled order still holds stock": `SELECT count(*) FROM orders.orders o JOIN inventory.reservations r ON r.order_id = o.id
 			WHERE o.status = 'CANCELLED' AND r.status = 'reserved'`,
+		"cancelled order still shipped": `SELECT count(*) FROM orders.orders o JOIN shipping.shipments s ON s.order_id = o.id
+			WHERE o.status = 'CANCELLED' AND s.status = 'scheduled'`,
 		"completed order without reservation": `SELECT count(*) FROM orders.orders o WHERE status = 'COMPLETED'
 			AND NOT EXISTS (SELECT 1 FROM inventory.reservations r WHERE r.order_id = o.id AND r.status = 'reserved')`,
 		"completed order without shipment": `SELECT count(*) FROM orders.orders o WHERE status = 'COMPLETED'
 			AND NOT EXISTS (SELECT 1 FROM shipping.shipments s WHERE s.order_id = o.id AND s.status = 'scheduled')`,
-		"orders shipped to AQ": `SELECT count(*) FROM orders.orders WHERE status = 'COMPLETED' AND ship_country = 'AQ'`,
-		"dead letters":         `SELECT count(*) FROM ops.dead_letters`,
+		"terminal order with a deadline": `SELECT count(*) FROM orders.orders WHERE status IN ('COMPLETED', 'CANCELLED') AND deadline_at IS NOT NULL`,
+		"orders shipped to AQ":           `SELECT count(*) FROM orders.orders WHERE status = 'COMPLETED' AND ship_country = 'AQ'`,
+		"dead letters":                   `SELECT count(*) FROM ops.dead_letters`,
 	}
 	for name, sql := range checks {
 		if c := p.scalar(sql); c != 0 {
 			t.Errorf("%s: %d", name, c)
 		}
-	}
-	// Duplicates were delivered and absorbed by the inboxes: each saga
-	// transition happened once even though every reply arrived twice.
-	dupes := p.scalar("SELECT count(*) FROM orders.order_history WHERE detail LIKE 'ignored:%'")
-	transitions := p.scalar("SELECT count(*) FROM orders.order_history WHERE detail IS NULL OR detail NOT LIKE 'ignored:%'")
-	if dupes != 0 {
-		t.Errorf("%d duplicate replies reached the state machine; the inbox should stop them", dupes)
-	}
-	if transitions < n*2 {
-		t.Errorf("only %d transitions for %d orders", transitions, n)
 	}
 }

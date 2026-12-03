@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -35,6 +36,51 @@ type options struct {
 	carrierFailureRate float64
 	maxAttempts        int
 	duplicateEvery     bool // publish every outbox message twice, bypassing broker dedup
+	deadlines          orders.Deadlines
+	scanInterval       time.Duration
+	// slowOrders makes every message of roughly a quarter of the orders
+	// (chosen by order id) fail transiently this many times before it is
+	// handled, so those orders' steps take far longer than the others'.
+	slowOrders int
+}
+
+// faults makes handlers fail transiently for chosen message types, so a
+// test can push a specific command into the DLQ.
+type faults struct {
+	mu       sync.Mutex
+	types    map[string]bool
+	slow     int
+	attempts map[uuid.UUID]int
+}
+
+func (f *faults) fail(types ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, t := range types {
+		f.types[t] = true
+	}
+}
+
+func (f *faults) heal() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.types)
+}
+
+func (f *faults) wrap(h consumer.Handler) consumer.Handler {
+	return func(ctx context.Context, env messaging.Envelope) error {
+		f.mu.Lock()
+		failing := f.types[env.Type]
+		if f.slow > 0 && env.OrderID[0]%4 == 0 && f.attempts[env.ID] < f.slow {
+			f.attempts[env.ID]++
+			failing = true
+		}
+		f.mu.Unlock()
+		if failing {
+			return fmt.Errorf("injected fault for %s", env.Type)
+		}
+		return h(ctx, env)
+	}
 }
 
 type pipeline struct {
@@ -46,6 +92,7 @@ type pipeline struct {
 	carrier *shipping.FakeCarrier
 	dlq     *dlq.Store
 	store   *orders.Store
+	faults  *faults
 }
 
 // duplicatingPublisher simulates at-least-once redelivery: every message is
@@ -76,7 +123,8 @@ func start(t *testing.T, o options) *pipeline {
 		t: t, pool: pool, nats: ns,
 		gateway: payment.NewFakeGateway(o.gatewayFailureRate, 0, 500_000),
 		carrier: shipping.NewFakeCarrier(o.carrierFailureRate, []string{"AQ"}),
-		store:   &orders.Store{Pool: pool},
+		store:   &orders.Store{Pool: pool, Deadlines: o.deadlines},
+		faults:  &faults{types: map[string]bool{}, slow: o.slowOrders, attempts: map[uuid.UUID]int{}},
 	}
 	var pub outbox.Publisher = messaging.Publisher{JS: ns.JS}
 	if o.duplicateEvery {
@@ -86,7 +134,7 @@ func start(t *testing.T, o options) *pipeline {
 
 	runner := func(name string, filters []string, h consumer.Handler) func(context.Context) error {
 		r := &consumer.Runner{
-			JS: ns.JS, Name: name, FilterSubjects: filters, Handler: h, MaxAttempts: o.maxAttempts,
+			JS: ns.JS, Name: name, FilterSubjects: filters, Handler: p.faults.wrap(h), MaxAttempts: o.maxAttempts,
 			Backoff: consumer.Backoff{Base: 5 * time.Millisecond, Max: 50 * time.Millisecond}, HandlerTimeout: 5 * time.Second, Logger: log,
 		}
 		return r.Run
@@ -95,7 +143,12 @@ func start(t *testing.T, o options) *pipeline {
 		r := &outbox.Relay{Pool: pool, Schema: schema, Publisher: pub, PollInterval: 100 * time.Millisecond, Logger: log}
 		return r.Run
 	}
-	orch := &orders.Orchestrator{Pool: pool, Store: p.store, Logger: log}
+	orch := &orders.Orchestrator{Pool: pool, Store: p.store, Deadlines: o.deadlines, Logger: log}
+	scanInterval := o.scanInterval
+	if scanInterval == 0 {
+		scanInterval = 50 * time.Millisecond
+	}
+	scanner := &orders.TimeoutScanner{Pool: pool, Deadlines: o.deadlines, Interval: scanInterval, Logger: log}
 	inv := &inventory.Service{Pool: pool, Logger: log}
 	pay := &payment.Service{Pool: pool, Gateway: p.gateway, Logger: log}
 	ship := &shipping.Service{Pool: pool, Carrier: p.carrier, Logger: log}
@@ -107,7 +160,7 @@ func start(t *testing.T, o options) *pipeline {
 		runner(inventory.Consumer, inventory.Subjects, inv.Handle),
 		runner(payment.Consumer, payment.Subjects, pay.Handle),
 		runner(shipping.Consumer, shipping.Subjects, ship.Handle),
-		rec.Run,
+		rec.Run, scanner.Run,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
