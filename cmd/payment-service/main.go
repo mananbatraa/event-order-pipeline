@@ -9,6 +9,7 @@ import (
 
 	"github.com/mananbatraa/event-order-pipeline/internal/app"
 	"github.com/mananbatraa/event-order-pipeline/internal/config"
+	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 	"github.com/mananbatraa/event-order-pipeline/internal/payment"
 )
 
@@ -38,7 +39,7 @@ func run(ctx context.Context) error {
 
 	log.Info("payment-service starting", "http", cfg.HTTPAddr, "gateway_failure_rate", failureRate)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, mux),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{payment.Schema}})),
 		deps.Relay(payment.Schema),
 		deps.Consumer(payment.Consumer, payment.Subjects, svc.Handle),
 	)

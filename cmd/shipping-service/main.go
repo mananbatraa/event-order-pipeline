@@ -7,6 +7,7 @@ import (
 
 	"github.com/mananbatraa/event-order-pipeline/internal/app"
 	"github.com/mananbatraa/event-order-pipeline/internal/config"
+	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 	"github.com/mananbatraa/event-order-pipeline/internal/shipping"
 )
 
@@ -33,7 +34,7 @@ func run(ctx context.Context) error {
 
 	log.Info("shipping-service starting", "http", cfg.HTTPAddr, "unserviceable", unserviceable)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, mux),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{shipping.Schema}})),
 		deps.Relay(shipping.Schema),
 		deps.Consumer(shipping.Consumer, shipping.Subjects, svc.Handle),
 	)

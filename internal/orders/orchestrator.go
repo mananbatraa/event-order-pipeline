@@ -29,6 +29,7 @@ type Orchestrator struct {
 	Store     *Store
 	Deadlines Deadlines
 	Logger    *slog.Logger
+	Hooks     Hooks
 }
 
 // Handle is the consumer.Handler for participant replies. The order row is
@@ -43,7 +44,9 @@ func (h *Orchestrator) Handle(ctx context.Context, env messaging.Envelope) error
 	_ = json.Unmarshal(env.Data, &failure)
 	ev := saga.Event{Type: env.Type, Reason: failure.Reason}
 
+	var committed func() // runs only once the transaction commits
 	_, err := inbox.Process(ctx, h.Pool, Schema, SagaConsumer, env, func(tx pgx.Tx) error {
+		committed = nil
 		o, err := scanOrder(tx.QueryRow(ctx, "SELECT "+orderColumns+" FROM orders.orders WHERE id = $1 FOR UPDATE", env.OrderID))
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
@@ -58,8 +61,13 @@ func (h *Orchestrator) Handle(ctx context.Context, env messaging.Envelope) error
 			h.logger().Info("saga event ignored", "order_id", o.ID, "event", env.Type, "why", dec.Why)
 			return appendHistory(ctx, tx, o.ID, &from, from, env.Type, &msgID, "ignored: "+dec.Why)
 		}
+		to, created := dec.Next.Status, o.CreatedAt
+		committed = func() { h.Hooks.transitioned(from, to, env.Type, created) }
 		return applyDecision(ctx, tx, h.Deadlines, o, dec, env, &msgID, false)
 	})
+	if err == nil && committed != nil {
+		committed()
+	}
 	return err
 }
 

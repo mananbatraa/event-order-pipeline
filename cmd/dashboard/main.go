@@ -4,12 +4,14 @@ package main
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/mananbatraa/event-order-pipeline/internal/app"
 	"github.com/mananbatraa/event-order-pipeline/internal/config"
 	"github.com/mananbatraa/event-order-pipeline/internal/dashboard"
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
+	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 )
 
 func main() { app.Main(run) }
@@ -32,10 +34,12 @@ func run(ctx context.Context) error {
 	store := &dlq.Store{Pool: deps.Pool, Publisher: messaging.Publisher{JS: deps.JS}}
 	srv := &dashboard.Server{DLQ: store, OrdersURL: ordersURL, PaymentAdminURL: paymentURL, Logger: log, Checks: deps.Checks()}
 	rec := &dlq.Recorder{Pool: deps.Pool, JS: deps.JS, Logger: log}
+	mux := http.NewServeMux()
+	mux.Handle("/", srv.Handler())
 
 	log.Info("dashboard starting", "http", cfg.HTTPAddr)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, srv.Handler()),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{DeadLetters: true})),
 		app.Component{Name: "dlq recorder", Run: rec.Run},
 	)
 }

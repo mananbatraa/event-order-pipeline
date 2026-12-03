@@ -8,6 +8,7 @@ import (
 	"github.com/mananbatraa/event-order-pipeline/internal/app"
 	"github.com/mananbatraa/event-order-pipeline/internal/config"
 	"github.com/mananbatraa/event-order-pipeline/internal/inventory"
+	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 )
 
 func main() { app.Main(run) }
@@ -39,7 +40,7 @@ func run(ctx context.Context) error {
 
 	log.Info("inventory-service starting", "http", cfg.HTTPAddr)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, mux),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{inventory.Schema}})),
 		deps.Relay(inventory.Schema),
 		deps.Consumer(inventory.Consumer, inventory.Subjects, svc.Handle),
 	)

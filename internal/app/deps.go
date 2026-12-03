@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,16 +16,18 @@ import (
 	"github.com/mananbatraa/event-order-pipeline/internal/consumer"
 	"github.com/mananbatraa/event-order-pipeline/internal/db"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
+	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 	"github.com/mananbatraa/event-order-pipeline/internal/outbox"
 )
 
 // Deps are the connections a service needs.
 type Deps struct {
-	Cfg  config.Common
-	Pool *pgxpool.Pool
-	NC   *nats.Conn
-	JS   jetstream.JetStream
-	Log  *slog.Logger
+	Cfg     config.Common
+	Pool    *pgxpool.Pool
+	NC      *nats.Conn
+	JS      jetstream.JetStream
+	Log     *slog.Logger
+	Metrics *metrics.Metrics
 }
 
 // Setup connects to Postgres (migrating it) and NATS (ensuring the streams).
@@ -58,7 +61,7 @@ func Setup(ctx context.Context, cfg config.Common, log *slog.Logger) (*Deps, err
 		pool.Close()
 		return nil, err
 	}
-	return &Deps{Cfg: cfg, Pool: pool, NC: nc, JS: js, Log: log}, nil
+	return &Deps{Cfg: cfg, Pool: pool, NC: nc, JS: js, Log: log, Metrics: metrics.New()}, nil
 }
 
 // Close releases the connections.
@@ -81,6 +84,7 @@ func (d *Deps) Relay(schema string) Component {
 		BatchSize:    d.Cfg.OutboxBatchSize,
 		PollInterval: d.Cfg.OutboxPollInterval,
 		Retention:    d.Cfg.OutboxRetention,
+		OnPublished:  d.Metrics.RelayHook(schema),
 	}
 	return Component{Name: "outbox relay " + schema, Run: r.Run}
 }
@@ -97,6 +101,7 @@ func (d *Deps) Consumer(name string, filters []string, h consumer.Handler) Compo
 		Backoff:        consumer.Backoff{Base: d.Cfg.ConsumerBackoffBase, Max: d.Cfg.ConsumerBackoffMax},
 		HandlerTimeout: d.Cfg.HandlerTimeout,
 		Logger:         d.Log,
+		OnOutcome:      d.Metrics.ConsumerHook(name),
 	}
 	return Component{Name: "consumer " + name, Run: r.Run}
 }
@@ -112,4 +117,21 @@ func (d *Deps) Checks() []Check {
 			return nil
 		}},
 	}
+}
+
+// Observe exposes GET /metrics on mux (registering db for scrape-time
+// database gauges, unless nil) and returns mux wrapped with request metrics
+// and request logging.
+func (d *Deps) Observe(mux *http.ServeMux, db *metrics.DBCollector) http.Handler {
+	if db != nil {
+		if db.Pool == nil {
+			db.Pool = d.Pool
+		}
+		if db.Logger == nil {
+			db.Logger = d.Log
+		}
+		d.Metrics.Registry.MustRegister(db)
+	}
+	mux.Handle("GET /metrics", d.Metrics.Handler())
+	return d.Metrics.Instrument(LogRequests(d.Log, mux))
 }

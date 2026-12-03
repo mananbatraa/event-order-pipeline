@@ -114,9 +114,7 @@ type TimeoutScanner struct {
 	Interval  time.Duration // default 1s
 	BatchSize int           // default 100
 	Logger    *slog.Logger
-	// OnTimeout, if set, is called after each committed timeout with the
-	// state the order timed out in.
-	OnTimeout func(from saga.Status)
+	Hooks     Hooks
 }
 
 // Run scans until ctx is cancelled.
@@ -167,8 +165,10 @@ func (s *TimeoutScanner) logger() *slog.Logger {
 // and returns how many it handled.
 func (s *TimeoutScanner) ScanOnce(ctx context.Context) (int, error) {
 	type timedOut struct {
-		id   uuid.UUID
-		from saga.Status
+		id      uuid.UUID
+		from    saga.Status
+		to      saga.Status
+		created time.Time
 	}
 	var done []timedOut
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
@@ -208,7 +208,7 @@ func (s *TimeoutScanner) ScanOnce(ctx context.Context) (int, error) {
 			if err := applyDecision(ctx, tx, s.Deadlines, o, dec, cause, nil, true); err != nil {
 				return fmt.Errorf("time out order %s: %w", o.ID, err)
 			}
-			done = append(done, timedOut{o.ID, from})
+			done = append(done, timedOut{o.ID, from, o.Status, o.CreatedAt})
 		}
 		return nil
 	})
@@ -220,9 +220,39 @@ func (s *TimeoutScanner) ScanOnce(ctx context.Context) (int, error) {
 	}
 	for _, d := range done {
 		s.logger().Warn("saga deadline passed", "order_id", d.id, "status", d.from)
-		if s.OnTimeout != nil {
-			s.OnTimeout(d.from)
-		}
+		s.Hooks.timedOut(d.from)
+		s.Hooks.transitioned(d.from, d.to, saga.Timeout, d.created)
 	}
 	return len(done), nil
+}
+
+// Hooks observe committed saga activity (the services wire them to
+// Prometheus). They run after the transaction commits, so a rolled-back
+// attempt is never counted. Any hook may be nil.
+type Hooks struct {
+	Placed     func()
+	Transition func(from, to saga.Status, event string)
+	Finished   func(status saga.Status, age time.Duration)
+	TimedOut   func(from saga.Status)
+}
+
+func (h Hooks) placed() {
+	if h.Placed != nil {
+		h.Placed()
+	}
+}
+
+func (h Hooks) timedOut(from saga.Status) {
+	if h.TimedOut != nil {
+		h.TimedOut(from)
+	}
+}
+
+func (h Hooks) transitioned(from, to saga.Status, event string, createdAt time.Time) {
+	if h.Transition != nil {
+		h.Transition(from, to, event)
+	}
+	if to.Terminal() && h.Finished != nil {
+		h.Finished(to, time.Since(createdAt))
+	}
 }

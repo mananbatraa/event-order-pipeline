@@ -70,7 +70,7 @@ func TestTimeoutScanner(t *testing.T) {
 
 	var timedOut []saga.Status
 	sc := &TimeoutScanner{Pool: pool, Deadlines: Deadlines{Step: time.Hour, Compensation: time.Minute}, BatchSize: 2, Logger: slog.New(slog.DiscardHandler),
-		OnTimeout: func(s saga.Status) { timedOut = append(timedOut, s) }}
+		Hooks: Hooks{TimedOut: func(s saga.Status) { timedOut = append(timedOut, s) }}}
 	total := 0
 	for {
 		n, err := sc.ScanOnce(ctx)

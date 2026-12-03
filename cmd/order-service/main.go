@@ -9,6 +9,7 @@ import (
 
 	"github.com/mananbatraa/event-order-pipeline/internal/app"
 	"github.com/mananbatraa/event-order-pipeline/internal/config"
+	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 	"github.com/mananbatraa/event-order-pipeline/internal/orders"
 )
 
@@ -32,16 +33,18 @@ func run(ctx context.Context) error {
 	}
 	defer deps.Close()
 
-	store := &orders.Store{Pool: deps.Pool, Deadlines: deadlines}
-	orch := &orders.Orchestrator{Pool: deps.Pool, Store: store, Deadlines: deadlines, Logger: log}
-	scanner := &orders.TimeoutScanner{Pool: deps.Pool, Deadlines: deadlines, Interval: scanInterval, Logger: log}
+	m := deps.Metrics
+	hooks := orders.Hooks{Placed: m.Placed, Transition: m.Transition, Finished: m.Finished, TimedOut: m.TimedOut}
+	store := &orders.Store{Pool: deps.Pool, Deadlines: deadlines, Hooks: hooks}
+	orch := &orders.Orchestrator{Pool: deps.Pool, Store: store, Deadlines: deadlines, Logger: log, Hooks: hooks}
+	scanner := &orders.TimeoutScanner{Pool: deps.Pool, Deadlines: deadlines, Interval: scanInterval, Logger: log, Hooks: hooks}
 	mux := http.NewServeMux()
 	(&orders.API{Store: store, Logger: log}).Register(mux)
 	app.HealthHandlers(mux, deps.Checks()...)
 
 	log.Info("order-service starting", "http", cfg.HTTPAddr)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, app.LogRequests(log, mux)),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{orders.Schema}, Orders: true})),
 		deps.Relay(orders.Schema),
 		deps.Consumer(orders.SagaConsumer, orders.SagaSubjects, orch.Handle),
 		app.Component{Name: "saga timeout scanner", Run: scanner.Run},

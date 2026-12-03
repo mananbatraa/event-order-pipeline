@@ -25,6 +25,7 @@ const orderColumns = `id, customer_id, status, total_cents, currency, ship_count
 type Store struct {
 	Pool      *pgxpool.Pool
 	Deadlines Deadlines
+	Hooks     Hooks
 }
 
 func scanOrder(row pgx.Row) (*Order, error) {
@@ -121,6 +122,7 @@ func (s *Store) PlaceOrder(ctx context.Context, req PlaceOrderRequest, idemKey s
 		}
 		return nil, false, fmt.Errorf("place order: %w", err)
 	}
+	s.Hooks.placed()
 	return o, true, nil
 }
 
