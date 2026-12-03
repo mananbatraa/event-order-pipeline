@@ -1,0 +1,230 @@
+// Package consumer runs JetStream pull consumers with retries, exponential
+// backoff and a dead-letter queue.
+package consumer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
+)
+
+// Handler processes one decoded message. Returning nil acks it. Returning a
+// Permanent error dead-letters it immediately; any other error is retried
+// with backoff until MaxAttempts, then dead-lettered.
+type Handler func(ctx context.Context, env messaging.Envelope) error
+
+// PermanentError marks a failure that retrying cannot fix.
+type PermanentError struct{ Err error }
+
+func (e *PermanentError) Error() string { return "permanent: " + e.Err.Error() }
+func (e *PermanentError) Unwrap() error { return e.Err }
+
+// Permanent wraps err so the runner dead-letters without retrying.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &PermanentError{Err: err}
+}
+
+// IsPermanent reports whether err (or anything it wraps) is permanent.
+func IsPermanent(err error) bool {
+	var p *PermanentError
+	return errors.As(err, &p)
+}
+
+// Outcome is what the runner did with a message (for logs, metrics, tests).
+type Outcome string
+
+// Outcomes.
+const (
+	Acked        Outcome = "acked"
+	Retried      Outcome = "retried"
+	DeadLettered Outcome = "dead_lettered"
+)
+
+// Runner consumes one durable consumer.
+type Runner struct {
+	JS             jetstream.JetStream
+	Stream         string
+	Name           string // durable name; also the DLQ subject suffix
+	FilterSubjects []string
+	Handler        Handler
+	MaxAttempts    int
+	Backoff        Backoff
+	HandlerTimeout time.Duration
+	AckWait        time.Duration
+	MaxAckPending  int
+	Logger         *slog.Logger
+
+	// OnOutcome, if set, is called after each message is settled.
+	OnOutcome func(subject string, o Outcome)
+}
+
+func (r *Runner) defaults() {
+	if r.MaxAttempts <= 0 {
+		r.MaxAttempts = 5
+	}
+	if r.HandlerTimeout <= 0 {
+		r.HandlerTimeout = 10 * time.Second
+	}
+	if r.AckWait <= 0 {
+		r.AckWait = r.HandlerTimeout + 20*time.Second
+	}
+	if r.MaxAckPending <= 0 {
+		r.MaxAckPending = 256
+	}
+	if r.Logger == nil {
+		r.Logger = slog.Default()
+	}
+	if r.Stream == "" {
+		r.Stream = messaging.PipelineStream
+	}
+}
+
+// Run creates (or updates) the durable consumer and processes messages until
+// ctx is cancelled.
+func (r *Runner) Run(ctx context.Context) error {
+	r.defaults()
+	log := r.Logger.With("component", "consumer", "consumer", r.Name)
+	cons, err := r.JS.CreateOrUpdateConsumer(ctx, r.Stream, jetstream.ConsumerConfig{
+		Durable:        r.Name,
+		FilterSubjects: r.FilterSubjects,
+		AckPolicy:      jetstream.AckExplicitPolicy,
+		AckWait:        r.AckWait,
+		// The runner counts attempts itself and dead-letters, so the server
+		// must never give up on a message silently.
+		MaxDeliver:    -1,
+		MaxAckPending: r.MaxAckPending,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	if err != nil {
+		return fmt.Errorf("create consumer %s: %w", r.Name, err)
+	}
+	iter, err := cons.Messages(jetstream.PullMaxMessages(64))
+	if err != nil {
+		return fmt.Errorf("consume %s: %w", r.Name, err)
+	}
+	stop := context.AfterFunc(ctx, iter.Stop)
+	defer stop()
+	log.Info("consumer started", "filters", r.FilterSubjects)
+	for {
+		msg, err := iter.Next()
+		if err != nil {
+			if errors.Is(err, jetstream.ErrMsgIteratorClosed) || ctx.Err() != nil {
+				return nil
+			}
+			log.Warn("next message", "err", err)
+			continue
+		}
+		r.handle(ctx, log, msg)
+	}
+}
+
+func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg) {
+	attempt := 1
+	var streamSeq uint64
+	if md, err := msg.Metadata(); err == nil {
+		attempt = int(md.NumDelivered) //nolint:gosec // delivery counts are small
+		streamSeq = md.Sequence.Stream
+	}
+	log = log.With("subject", msg.Subject(), "attempt", attempt, "stream_seq", streamSeq)
+
+	env, err := messaging.Decode(msg.Data())
+	if err != nil {
+		r.deadLetter(ctx, log, msg, attempt, streamSeq, err)
+		return
+	}
+	log = log.With("message_id", env.ID, "order_id", env.OrderID)
+
+	hctx, cancel := context.WithTimeout(ctx, r.HandlerTimeout)
+	err = r.safeHandle(hctx, env)
+	cancel()
+
+	switch {
+	case err == nil:
+		if ackErr := msg.Ack(); ackErr != nil {
+			log.Warn("ack failed; message will be redelivered", "err", ackErr)
+		}
+		r.outcome(msg.Subject(), Acked)
+	case ctx.Err() != nil:
+		// Shutting down: let the message be redelivered promptly elsewhere.
+		_ = msg.Nak()
+	case IsPermanent(err) || attempt >= r.MaxAttempts:
+		r.deadLetter(ctx, log, msg, attempt, streamSeq, err)
+	default:
+		delay := r.Backoff.Delay(attempt)
+		log.Warn("handler failed; retrying", "err", err, "retry_in", delay.String())
+		if nakErr := msg.NakWithDelay(delay); nakErr != nil {
+			log.Warn("nak failed", "err", nakErr)
+		}
+		r.outcome(msg.Subject(), Retried)
+	}
+}
+
+// safeHandle converts a handler panic into a permanent error so one poison
+// message cannot crash the service.
+func (r *Runner) safeHandle(ctx context.Context, env messaging.Envelope) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = Permanent(fmt.Errorf("handler panic: %v", p))
+		}
+	}()
+	return r.Handler(ctx, env)
+}
+
+// deadLetter publishes the original message to dlq.<name> with failure
+// headers, then acks the original. If the DLQ publish fails the original is
+// nak'd instead, so nothing is lost.
+func (r *Runner) deadLetter(ctx context.Context, log *slog.Logger, msg jetstream.Msg, attempt int, streamSeq uint64, cause error) {
+	dlq := nats.NewMsg(messaging.DLQSubjectPrefix + r.Name)
+	dlq.Data = msg.Data()
+	for k, vs := range msg.Headers() {
+		if k == jetstream.MsgIDHeader {
+			continue
+		}
+		for _, v := range vs {
+			dlq.Header.Add(k, v)
+		}
+	}
+	errText := cause.Error()
+	if len(errText) > 2000 {
+		errText = errText[:2000]
+	}
+	dlq.Header.Set(messaging.HeaderDLQConsumer, r.Name)
+	dlq.Header.Set(messaging.HeaderDLQSubject, msg.Subject())
+	dlq.Header.Set(messaging.HeaderDLQError, errText)
+	dlq.Header.Set(messaging.HeaderDLQAttempts, strconv.Itoa(attempt))
+	dlq.Header.Set(messaging.HeaderDLQStreamSeq, strconv.FormatUint(streamSeq, 10))
+
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	// Dedup on the original stream sequence: a crash between this publish and
+	// the ack below must not create two dead letters.
+	dedupID := fmt.Sprintf("%s:%s:%d", r.Stream, r.Name, streamSeq)
+	if _, err := r.JS.PublishMsg(pctx, dlq, jetstream.WithMsgID(dedupID)); err != nil {
+		log.Error("dead-letter publish failed; will retry", "err", err)
+		_ = msg.NakWithDelay(r.Backoff.Delay(attempt))
+		r.outcome(msg.Subject(), Retried)
+		return
+	}
+	log.Error("message dead-lettered", "err", cause)
+	if err := msg.Ack(); err != nil {
+		log.Warn("ack after dead-letter failed", "err", err)
+	}
+	r.outcome(msg.Subject(), DeadLettered)
+}
+
+func (r *Runner) outcome(subject string, o Outcome) {
+	if r.OnOutcome != nil {
+		r.OnOutcome(subject, o)
+	}
+}
