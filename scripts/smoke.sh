@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Smoke test against a running docker-compose stack: places one order per
+# saga path and waits for each to reach its expected terminal status.
+set -euo pipefail
+API=${API:-http://localhost:8080}
+DASH=${DASH:-http://localhost:8090}
+
+wait_ready() {
+  for url in "$API/readyz" "$DASH/readyz" http://localhost:8081/readyz http://localhost:8082/readyz http://localhost:8083/readyz; do
+    for _ in $(seq 1 60); do
+      curl -fsS "$url" >/dev/null 2>&1 && break
+      sleep 1
+    done
+    curl -fsS "$url" >/dev/null || { echo "not ready: $url"; exit 1; }
+  done
+}
+
+place() { # token country sku qty
+  curl -fsS -X POST "$API/v1/orders" -H 'Content-Type: application/json' -H "Idempotency-Key: smoke-$RANDOM-$RANDOM" \
+    -d "{\"customer_id\":\"smoke\",\"currency\":\"USD\",\"ship_country\":\"$2\",\"payment_token\":\"$1\",\"items\":[{\"sku\":\"$3\",\"quantity\":$4,\"unit_price_cents\":1999}]}" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
+}
+
+expect() { # id status
+  for _ in $(seq 1 60); do
+    got=$(curl -fsS "$API/v1/orders/$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+    [ "$got" = "$2" ] && { echo "ok   $1 -> $2"; return 0; }
+    sleep 1
+  done
+  echo "FAIL $1: status $got, want $2"; return 1
+}
+
+wait_ready
+# Keep the smoke run deterministic regardless of the compose failure rates.
+curl -fsS -X PUT localhost:8082/admin/gateway -H 'Content-Type: application/json' -d '{"failure_rate":0}' >/dev/null
+
+expect "$(place tok_visa US SKU-MOUSE 1)" COMPLETED
+expect "$(place tok_declined US SKU-MOUSE 1)" CANCELLED
+expect "$(place tok_visa AQ SKU-MOUSE 1)" CANCELLED
+expect "$(place tok_visa US SKU-RARE 5)" CANCELLED
+
+id=$(place tok_gateway_down US SKU-MOUSE 1)
+for _ in $(seq 1 90); do
+  n=$(curl -fsS "$DASH/api/dlq?status=pending" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["dead_letters"]))')
+  [ "$n" -ge 1 ] && break
+  sleep 1
+done
+[ "$n" -ge 1 ] || { echo "FAIL: gateway-down order never reached the DLQ"; exit 1; }
+echo "ok   $id dead-lettered ($n pending)"
+echo "smoke test passed"

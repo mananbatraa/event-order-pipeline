@@ -1,0 +1,89 @@
+name: event-order-pipeline
+
+x-service: &service
+  image: event-order-pipeline:dev
+  build: .
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    nats: { condition: service_healthy }
+
+x-env: &env
+  DATABASE_URL: postgres://pipeline:pipeline@postgres:5432/pipeline?sslmode=disable
+  NATS_URL: nats://nats:4222
+  LOG_LEVEL: info
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pipeline
+      POSTGRES_PASSWORD: pipeline
+      POSTGRES_DB: pipeline
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pipeline"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  nats:
+    image: nats:2.12-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports: ["4222:4222", "8222:8222"]
+    volumes: [natsdata:/data]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz?js-enabled-only=true"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  order-service:
+    <<: *service
+    command: ["order-service"]
+    environment:
+      <<: *env
+      HTTP_ADDR: ":8080"
+    ports: ["8080:8080"]
+
+  inventory-service:
+    <<: *service
+    command: ["inventory-service"]
+    environment:
+      <<: *env
+      HTTP_ADDR: ":8081"
+    ports: ["8081:8081"]
+
+  payment-service:
+    <<: *service
+    command: ["payment-service"]
+    environment:
+      <<: *env
+      HTTP_ADDR: ":8082"
+      PAYMENT_GATEWAY_FAILURE_RATE: "${PAYMENT_GATEWAY_FAILURE_RATE:-0.1}"
+    ports: ["8082:8082"]
+
+  shipping-service:
+    <<: *service
+    command: ["shipping-service"]
+    environment:
+      <<: *env
+      HTTP_ADDR: ":8083"
+      CARRIER_FAILURE_RATE: "${CARRIER_FAILURE_RATE:-0.1}"
+      UNSERVICEABLE_COUNTRIES: AQ
+    ports: ["8083:8083"]
+
+  dashboard:
+    <<: *service
+    command: ["dashboard"]
+    environment:
+      <<: *env
+      HTTP_ADDR: ":8090"
+      ORDER_SERVICE_URL: http://order-service:8080
+      PAYMENT_SERVICE_URL: http://payment-service:8082
+    ports: ["8090:8090"]
+
+volumes:
+  pgdata:
+  natsdata:
