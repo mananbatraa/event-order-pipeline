@@ -10,7 +10,10 @@ import (
 	"testing"
 	"time"
 
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
+	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/orders"
 	"github.com/mananbatraa/event-order-pipeline/internal/payment"
 	"github.com/mananbatraa/event-order-pipeline/internal/saga"
@@ -40,6 +43,27 @@ func TestHappyPathCompletesOrder(t *testing.T) {
 	testutil.Eventually(t, 5*time.Second, "order.completed published", func() bool {
 		return p.scalar("SELECT count(*) FROM orders.outbox WHERE subject = 'evt.order.completed' AND published_at IS NOT NULL") == 1
 	})
+
+	// The metrics saw the same story.
+	m := p.metrics
+	if v := promtest.ToFloat64(m.OrdersPlaced); v != 1 {
+		t.Errorf("orders placed = %v", v)
+	}
+	for _, tr := range [][3]string{
+		{"PENDING", "RESERVED", messaging.EvtInventoryReserved},
+		{"RESERVED", "PAID", messaging.EvtPaymentSucceeded},
+		{"PAID", "COMPLETED", messaging.EvtShipmentScheduled},
+	} {
+		if v := promtest.ToFloat64(m.SagaTransitions.WithLabelValues(tr[0], tr[1], tr[2])); v != 1 {
+			t.Errorf("transition %v counted %v times", tr, v)
+		}
+	}
+	if n := promtest.CollectAndCount(m.OrderDuration); n != 1 {
+		t.Errorf("order duration series = %d", n)
+	}
+	if v := promtest.ToFloat64(m.ConsumerMessages.WithLabelValues("payment", messaging.CmdChargePayment, "acked")); v != 1 {
+		t.Errorf("payment acks = %v", v)
+	}
 }
 
 func TestOutOfStockCancelsWithoutCharging(t *testing.T) {

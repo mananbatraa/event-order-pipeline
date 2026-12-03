@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
@@ -122,6 +123,9 @@ func TestTimeoutInPaidCancelsShipmentAndRefunds(t *testing.T) {
 	got := p.waitStatus(o.ID, saga.Cancelled)
 	if got.FailureReason != "timed out in PAID waiting for shipping" {
 		t.Fatalf("reason = %q", got.FailureReason)
+	}
+	if v := promtest.ToFloat64(p.metrics.SagaTimeouts.WithLabelValues("PAID")); v != 1 {
+		t.Errorf("PAID timeouts metric = %v", v)
 	}
 	if n := p.scalar("SELECT count(*) FROM payments.payments WHERE order_id = $1 AND status = 'refunded'", o.ID); n != 1 {
 		t.Fatal("payment not refunded")

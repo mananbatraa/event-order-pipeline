@@ -23,6 +23,7 @@ import (
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
 	"github.com/mananbatraa/event-order-pipeline/internal/inventory"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
+	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 	"github.com/mananbatraa/event-order-pipeline/internal/orders"
 	"github.com/mananbatraa/event-order-pipeline/internal/outbox"
 	"github.com/mananbatraa/event-order-pipeline/internal/payment"
@@ -93,6 +94,7 @@ type pipeline struct {
 	dlq     *dlq.Store
 	store   *orders.Store
 	faults  *faults
+	metrics *metrics.Metrics
 }
 
 // duplicatingPublisher simulates at-least-once redelivery: every message is
@@ -125,7 +127,11 @@ func start(t *testing.T, o options) *pipeline {
 		carrier: shipping.NewFakeCarrier(o.carrierFailureRate, []string{"AQ"}),
 		store:   &orders.Store{Pool: pool, Deadlines: o.deadlines},
 		faults:  &faults{types: map[string]bool{}, slow: o.slowOrders, attempts: map[uuid.UUID]int{}},
+		metrics: metrics.New(),
 	}
+	m := p.metrics
+	hooks := orders.Hooks{Placed: m.Placed, Transition: m.Transition, Finished: m.Finished, TimedOut: m.TimedOut}
+	p.store.Hooks = hooks
 	var pub outbox.Publisher = messaging.Publisher{JS: ns.JS}
 	if o.duplicateEvery {
 		pub = duplicatingPublisher{inner: messaging.Publisher{JS: ns.JS}}
@@ -136,19 +142,20 @@ func start(t *testing.T, o options) *pipeline {
 		r := &consumer.Runner{
 			JS: ns.JS, Name: name, FilterSubjects: filters, Handler: p.faults.wrap(h), MaxAttempts: o.maxAttempts,
 			Backoff: consumer.Backoff{Base: 5 * time.Millisecond, Max: 50 * time.Millisecond}, HandlerTimeout: 5 * time.Second, Logger: log,
+			OnOutcome: m.ConsumerHook(name),
 		}
 		return r.Run
 	}
 	relay := func(schema string) func(context.Context) error {
-		r := &outbox.Relay{Pool: pool, Schema: schema, Publisher: pub, PollInterval: 100 * time.Millisecond, Logger: log}
+		r := &outbox.Relay{Pool: pool, Schema: schema, Publisher: pub, PollInterval: 100 * time.Millisecond, Logger: log, OnPublished: m.RelayHook(schema)}
 		return r.Run
 	}
-	orch := &orders.Orchestrator{Pool: pool, Store: p.store, Deadlines: o.deadlines, Logger: log}
+	orch := &orders.Orchestrator{Pool: pool, Store: p.store, Deadlines: o.deadlines, Logger: log, Hooks: hooks}
 	scanInterval := o.scanInterval
 	if scanInterval == 0 {
 		scanInterval = 50 * time.Millisecond
 	}
-	scanner := &orders.TimeoutScanner{Pool: pool, Deadlines: o.deadlines, Interval: scanInterval, Logger: log}
+	scanner := &orders.TimeoutScanner{Pool: pool, Deadlines: o.deadlines, Interval: scanInterval, Logger: log, Hooks: hooks}
 	inv := &inventory.Service{Pool: pool, Logger: log}
 	pay := &payment.Service{Pool: pool, Gateway: p.gateway, Logger: log}
 	ship := &shipping.Service{Pool: pool, Carrier: p.carrier, Logger: log}
