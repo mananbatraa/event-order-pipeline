@@ -1,0 +1,72 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
+	"github.com/mananbatraa/event-order-pipeline/internal/testutil"
+)
+
+func TestDLQCtl(t *testing.T) {
+	pool := testutil.NewDB(t)
+	ns := testutil.StartNATS(t)
+	ctx := context.Background()
+	t.Setenv("DATABASE_URL", pool.Config().ConnString())
+	t.Setenv("NATS_URL", ns.Server.ClientURL())
+
+	env, _ := messaging.New(messaging.CmdChargePayment, uuid.New(), messaging.ChargePayment{AmountCents: 5})
+	body, _ := env.Marshal()
+	for i, consumer := range []string{"payment", "shipping"} {
+		if _, err := pool.Exec(ctx, `INSERT INTO ops.dead_letters (dlq_stream_seq, message_id, consumer, original_subject, body, error, attempts)
+			VALUES ($1, $2, $3, $4, $5, 'gateway down', 5)`, i+1, env.ID, consumer, env.Type, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := run(ctx, args, &out)
+		return out.String(), err
+	}
+
+	out, err := run("list")
+	if err != nil || !strings.Contains(out, "payment") || !strings.Contains(out, "gateway down") || strings.Count(out, "\n") != 3 {
+		t.Fatalf("list: %v\n%s", err, out)
+	}
+	if out, err = run("list", "-consumer", "shipping"); err != nil || strings.Count(out, "\n") != 2 {
+		t.Fatalf("list -consumer: %v\n%s", err, out)
+	}
+	if out, err = run("show", "1"); err != nil || !strings.Contains(out, `"original_subject": "cmd.payment.charge"`) || !strings.Contains(out, `"amount_cents": 5`) {
+		t.Fatalf("show: %v\n%s", err, out)
+	}
+
+	stream, _ := ns.JS.Stream(ctx, messaging.PipelineStream)
+	if out, err = run("replay", "-all", "-consumer", "payment"); err != nil || !strings.Contains(out, "replayed 1 -> cmd.payment.charge (replay #1)") {
+		t.Fatalf("replay: %v\n%s", err, out)
+	}
+	if info, _ := stream.Info(ctx); info.State.Msgs != 1 {
+		t.Fatalf("replay published %d messages", info.State.Msgs)
+	}
+	if out, err = run("replay", "1"); err == nil || !strings.Contains(out, "not pending") {
+		t.Fatalf("second replay: %v\n%s", err, out)
+	}
+	if out, err = run("discard", "2"); err != nil || !strings.Contains(out, "discarded 2") {
+		t.Fatalf("discard: %v\n%s", err, out)
+	}
+	if out, _ = run("list"); strings.Count(out, "\n") != 1 {
+		t.Fatalf("pending list should be empty:\n%s", out)
+	}
+	if out, _ = run("list", "-status", ""); strings.Count(out, "\n") != 3 {
+		t.Fatalf("all list:\n%s", out)
+	}
+
+	for _, bad := range [][]string{{}, {"nope"}, {"show"}, {"show", "x"}, {"discard"}, {"discard", "-all"}} {
+		if _, err := run(bad...); err == nil {
+			t.Errorf("%v: expected error", bad)
+		}
+	}
+}
