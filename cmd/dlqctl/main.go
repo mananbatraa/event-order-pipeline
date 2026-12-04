@@ -49,7 +49,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	pool, err := db.Open(cctx, dbURL)
+	pool, err := db.Open(cctx, dbURL, 2)
 	if err != nil {
 		return err
 	}

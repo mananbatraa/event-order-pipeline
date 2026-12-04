@@ -34,7 +34,7 @@ type Deps struct {
 func Setup(ctx context.Context, cfg config.Common, log *slog.Logger) (*Deps, error) {
 	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	pool, err := db.Open(sctx, cfg.DatabaseURL)
+	pool, err := db.Open(sctx, cfg.DatabaseURL, cfg.DBMaxConns)
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +100,7 @@ func (d *Deps) Consumer(name string, filters []string, h consumer.Handler) Compo
 		MaxAttempts:    d.Cfg.ConsumerMaxAttempts,
 		Backoff:        consumer.Backoff{Base: d.Cfg.ConsumerBackoffBase, Max: d.Cfg.ConsumerBackoffMax},
 		HandlerTimeout: d.Cfg.HandlerTimeout,
+		Workers:        d.Cfg.ConsumerWorkers,
 		Logger:         d.Log,
 		OnOutcome:      d.Metrics.ConsumerHook(name),
 	}

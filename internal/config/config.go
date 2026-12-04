@@ -123,6 +123,9 @@ type Common struct {
 	HTTPAddr    string
 	LogLevel    slog.Level
 
+	DBMaxConns int
+
+	ConsumerWorkers     int
 	ConsumerMaxAttempts int
 	ConsumerBackoffBase time.Duration
 	ConsumerBackoffMax  time.Duration
@@ -140,6 +143,8 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 		DatabaseURL:         e.Required("DATABASE_URL"),
 		NATSURL:             e.String("NATS_URL", "nats://127.0.0.1:4222"),
 		HTTPAddr:            e.String("HTTP_ADDR", defaultAddr),
+		DBMaxConns:          e.Int("DB_MAX_CONNS", 20),
+		ConsumerWorkers:     e.Int("CONSUMER_WORKERS", 8),
 		ConsumerMaxAttempts: e.Int("CONSUMER_MAX_ATTEMPTS", 5),
 		ConsumerBackoffBase: e.Duration("CONSUMER_BACKOFF_BASE", 500*time.Millisecond),
 		ConsumerBackoffMax:  e.Duration("CONSUMER_BACKOFF_MAX", 30*time.Second),
@@ -153,6 +158,12 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 	}
 	if c.ConsumerMaxAttempts < 1 {
 		e.errs = append(e.errs, "CONSUMER_MAX_ATTEMPTS must be at least 1")
+	}
+	if c.ConsumerWorkers < 1 {
+		e.errs = append(e.errs, "CONSUMER_WORKERS must be at least 1")
+	}
+	if c.DBMaxConns < 1 {
+		e.errs = append(e.errs, "DB_MAX_CONNS must be at least 1")
 	}
 	if c.OutboxBatchSize < 1 {
 		e.errs = append(e.errs, "OUTBOX_BATCH_SIZE must be at least 1")

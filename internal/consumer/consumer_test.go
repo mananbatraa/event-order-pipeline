@@ -26,11 +26,16 @@ type harness struct {
 
 func newHarness(t *testing.T, maxAttempts int, h consumer.Handler) *harness {
 	t.Helper()
+	return newHarnessWorkers(t, maxAttempts, 1, h)
+}
+
+func newHarnessWorkers(t *testing.T, maxAttempts, workers int, h consumer.Handler) *harness {
+	t.Helper()
 	ns := testutil.StartNATS(t)
 	hs := &harness{t: t, ns: ns, pub: messaging.Publisher{JS: ns.JS}}
 	r := &consumer.Runner{
 		JS: ns.JS, Name: "test", FilterSubjects: []string{"cmd.test.>"}, Handler: h, MaxAttempts: maxAttempts,
-		Backoff: consumer.Backoff{Base: 10 * time.Millisecond, Max: 40 * time.Millisecond}, HandlerTimeout: time.Second,
+		Backoff: consumer.Backoff{Base: 10 * time.Millisecond, Max: 40 * time.Millisecond}, HandlerTimeout: time.Second, Workers: workers,
 		OnOutcome: func(_ string, o consumer.Outcome, _ time.Duration) {
 			hs.mu.Lock()
 			hs.out = append(hs.out, o)
@@ -194,5 +199,95 @@ func TestPoisonMessagesAreDeadLettered(t *testing.T) {
 	})
 	if calls.Load() != 1 {
 		t.Fatalf("panicking handler retried: %d calls", calls.Load())
+	}
+}
+
+func (h *harness) publishFor(orderID uuid.UUID, n int) {
+	h.t.Helper()
+	env, err := messaging.New("cmd.test.do", orderID, map[string]int{"n": n})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	b, _ := env.Marshal()
+	if err := h.pub.Publish(context.Background(), env.Type, env.ID.String(), b, nil); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func TestShard(t *testing.T) {
+	id := uuid.New()
+	env, _ := messaging.New("cmd.test.do", id, nil)
+	b, _ := env.Marshal()
+	first := consumer.Shard(b, 8)
+	if first < 0 || first >= 8 {
+		t.Fatalf("shard %d out of range", first)
+	}
+	other, _ := messaging.New("evt.test.done", id, map[string]int{"x": 1})
+	ob, _ := other.Marshal()
+	if consumer.Shard(ob, 8) != first {
+		t.Fatal("messages of one order landed on different shards")
+	}
+	if consumer.Shard([]byte("not json"), 8) != 0 || consumer.Shard(b, 1) != 0 {
+		t.Fatal("fallback shard should be 0")
+	}
+	seen := map[int]bool{}
+	for range 200 {
+		e, _ := messaging.New("cmd.test.do", uuid.New(), nil)
+		eb, _ := e.Marshal()
+		seen[consumer.Shard(eb, 8)] = true
+	}
+	if len(seen) != 8 {
+		t.Fatalf("200 orders used only %d of 8 shards", len(seen))
+	}
+}
+
+// With workers, different orders are handled in parallel while one order's
+// messages keep their delivery order.
+func TestWorkersParallelAcrossOrdersSerialWithinOrder(t *testing.T) {
+	const workers, orders, perOrder = 4, 8, 5
+	var mu sync.Mutex
+	seq := map[uuid.UUID][]int{}
+	var inFlight, peak atomic.Int32
+	h := newHarnessWorkers(t, 3, workers, func(_ context.Context, env messaging.Envelope) error {
+		n := inFlight.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		inFlight.Add(-1)
+		var body struct{ N int }
+		_ = env.DecodeData(&body)
+		mu.Lock()
+		seq[env.OrderID] = append(seq[env.OrderID], body.N)
+		mu.Unlock()
+		return nil
+	})
+	ids := make([]uuid.UUID, orders)
+	for i := range ids {
+		ids[i] = uuid.New()
+	}
+	for n := range perOrder {
+		for _, id := range ids {
+			h.publishFor(id, n)
+		}
+	}
+	testutil.Eventually(t, 10*time.Second, "all handled", func() bool { return len(h.outcomes()) == orders*perOrder })
+	mu.Lock()
+	defer mu.Unlock()
+	for id, got := range seq {
+		for i, n := range got {
+			if n != i {
+				t.Fatalf("order %s handled out of order: %v", id, got)
+			}
+		}
+	}
+	if peak.Load() < 2 {
+		t.Fatalf("peak concurrency %d: workers did not run in parallel", peak.Load())
+	}
+	if peak.Load() > workers {
+		t.Fatalf("peak concurrency %d exceeds %d workers", peak.Load(), workers)
 	}
 }

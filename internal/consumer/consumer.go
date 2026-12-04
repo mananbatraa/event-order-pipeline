@@ -4,11 +4,16 @@ package consumer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"strconv"
+	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -63,7 +68,12 @@ type Runner struct {
 	HandlerTimeout time.Duration
 	AckWait        time.Duration
 	MaxAckPending  int
-	Logger         *slog.Logger
+	// Workers is how many messages are handled concurrently. Messages are
+	// sharded by order id, so one order's messages are still handled one
+	// at a time in delivery order while different orders run in parallel.
+	// Default 1 (strictly sequential).
+	Workers int
+	Logger  *slog.Logger
 
 	// OnOutcome, if set, is called after each delivery is settled, with the
 	// time spent on it.
@@ -88,6 +98,9 @@ func (r *Runner) defaults() {
 	}
 	if r.Stream == "" {
 		r.Stream = messaging.PipelineStream
+	}
+	if r.Workers <= 0 {
+		r.Workers = 1
 	}
 }
 
@@ -116,7 +129,39 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	stop := context.AfterFunc(ctx, iter.Stop)
 	defer stop()
-	log.Info("consumer started", "filters", r.FilterSubjects)
+	log.Info("consumer started", "filters", r.FilterSubjects, "workers", r.Workers)
+	if r.Workers == 1 {
+		for {
+			msg, err := iter.Next()
+			if err != nil {
+				if errors.Is(err, jetstream.ErrMsgIteratorClosed) || ctx.Err() != nil {
+					return nil
+				}
+				log.Warn("next message", "err", err)
+				continue
+			}
+			r.handle(ctx, log, msg)
+		}
+	}
+
+	// Sharded workers: a small buffer per shard keeps the dispatcher from
+	// blocking on one slow order while others wait.
+	shards := make([]chan jetstream.Msg, r.Workers)
+	var wg sync.WaitGroup
+	for i := range shards {
+		shards[i] = make(chan jetstream.Msg, 16)
+		wg.Go(func() {
+			for msg := range shards[i] {
+				r.handle(ctx, log, msg)
+			}
+		})
+	}
+	defer func() {
+		for _, ch := range shards {
+			close(ch)
+		}
+		wg.Wait()
+	}()
 	for {
 		msg, err := iter.Next()
 		if err != nil {
@@ -126,8 +171,31 @@ func (r *Runner) Run(ctx context.Context) error {
 			log.Warn("next message", "err", err)
 			continue
 		}
-		r.handle(ctx, log, msg)
+		select {
+		case shards[Shard(msg.Data(), r.Workers)] <- msg:
+		case <-ctx.Done():
+			_ = msg.Nak()
+			return nil
+		}
 	}
+}
+
+// Shard picks the worker for a message body: by order id, so one order's
+// messages share a worker. Undecodable bodies go to worker 0 (they are
+// dead-lettered there).
+func Shard(body []byte, workers int) int {
+	if workers <= 1 {
+		return 0
+	}
+	var head struct {
+		OrderID uuid.UUID `json:"order_id"`
+	}
+	if json.Unmarshal(body, &head) != nil || head.OrderID == uuid.Nil {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write(head.OrderID[:])
+	return int(h.Sum32() % uint32(workers)) //nolint:gosec // workers is small and positive
 }
 
 func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg) {

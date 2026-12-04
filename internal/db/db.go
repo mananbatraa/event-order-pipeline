@@ -24,10 +24,13 @@ var migrationFS embed.FS
 const migrationLockKey = 7_420_001
 
 // Open connects a pool and waits until Postgres answers, up to ctx's deadline.
-func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
+func Open(ctx context.Context, url string, maxConns int) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	if maxConns > 0 {
+		cfg.MaxConns = int32(min(maxConns, 1000)) //nolint:gosec // bounded above
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
