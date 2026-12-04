@@ -22,8 +22,9 @@ correct when the network, the broker and third parties misbehave:
 
 ![Dashboard](docs/dashboard.png)
 
-*A shipping failure (no carrier serves AQ) after payment: the saga refunds the payment, releases the stock and
-cancels the order. One charge is in the DLQ after the gateway stayed down for 5 attempts, ready to replay.*
+*A payment gateway outage: ten charges failed 5 times each and sit in the DLQ. The stuck-orders panel lists every
+order that is overdue, has timed out, or has not moved for 30 s, with the dead letters holding it up, one click
+from replay.*
 
 ## Architecture
 
@@ -167,6 +168,15 @@ double effect) under a new broker dedup id (`<id>:replay:<n>`). To see the whole
 "payment gateway failure rate" slider to 100%, place an order, wait for it to dead-letter, set the slider back to 0%,
 and press Replay: the order continues from `RESERVED` to `COMPLETED`.
 
+### Stuck orders
+
+`GET /v1/orders/stuck` lists non-terminal orders that need a look, most urgent first: **overdue** (deadline passed,
+longest overdue first), **timed out** (a deadline already fired, so the order is compensating) and **no progress**
+(no transition for `min_age`, default 30 s). Each carries `stuck_reason`, `stuck_for_seconds` and
+`overdue_seconds`, measured on the database clock like the timeout scanner. The dashboard's panel joins every
+stuck order with its pending dead letters (dead letters expose the `order_id` from their envelope), which is
+usually the answer to "why", and offers Replay right there.
+
 ### HTTP API (order-service)
 
 | Method | Path | Notes |
@@ -174,6 +184,7 @@ and press Replay: the order continues from `RESERVED` to `COMPLETED`.
 | `POST` | `/v1/orders` | `Idempotency-Key` header optional; a retry returns `200` with the original order and `Idempotent-Replayed: true`; the same key with a different body is `409` |
 | `GET` | `/v1/orders/{id}` | order, items and saga history |
 | `GET` | `/v1/orders?status=&limit=` | newest first |
+| `GET` | `/v1/orders/stuck?min_age=30s&limit=20` | overdue, timed-out and idle non-terminal orders, most urgent first |
 | `GET` | `/v1/stats` | order counts by status |
 | `GET` | `/healthz`, `/readyz` | liveness; readiness checks Postgres and NATS (every service) |
 
@@ -267,7 +278,11 @@ sequenceDiagram
   are span attributes, and logs carry `trace_id`.
 - The order row keeps the placing request's context, so a **saga timeout** fired by the background scanner (no
   incoming message to continue) still joins the order's trace, with the compensations it sends under it.
-- Dead letters keep their headers, so a replayed message lands in the original trace.
+- A **DLQ replay** joins the order's trace too. The dead letter keeps the failed message's trace context; the replay
+  opens a `dlq replay` producer span parented to it, **links** the operator request that pressed Replay, and
+  publishes its own context, so the retried handler and the rest of the saga hang under the replay. (NATS hands
+  headers back as `Traceparent`; `tracing.CanonicalHeaders` restores the key the W3C propagator looks up. Before
+  that fix a replay silently started a new, orphaned trace, which `TestDLQReplayJoinsOrderTrace` now catches.)
 - Sampling is parent-based on a trace-id ratio, so an order is traced end to end or not at all.
 
 `TestOrderSagaIsOneTrace` places an order through the traced API and asserts that every publish and process span of
@@ -278,6 +293,11 @@ with `TRACE_UI_URL` set, links to it in Jaeger.
 ![Jaeger trace of a cancelled order](docs/jaeger-trace.png)
 
 *One order to AQ (no carrier): reserve, charge, the shipping failure, then refund and release, across four services.*
+
+![Jaeger trace of a replayed order](docs/jaeger-replay.png)
+
+*A charge fails five times during a gateway outage (red), sits in the DLQ for 57 s, and is replayed from the
+dashboard: the `dlq replay` span (with a link to the operator's request) continues the same trace to completion.*
 
 ### Grafana
 
@@ -320,6 +340,28 @@ What the numbers say:
   order completes three saga steps (six messages, six transactions, two outbox hops each) in about 36 ms, most of
   it the two 20 ms external calls.
 - Transient failures cost throughput (retries with backoff) but no orders: all 2,000 completed.
+
+### Tracing overhead
+
+Same setup, failure rates 0, five runs back to back alternating tracing off (no exporter; context still
+propagates), every trace exported to Jaeger, and 10% sampled. Jaeger ran on the same 4 vCPUs.
+
+| Tracing | Saturated throughput (1,000 orders) | Steady 100 orders/s: end-to-end p50 / p95 / p99 | `POST /v1/orders` p50 |
+| --- | --- | --- | --- |
+| off (run 1) | 135 orders/s | 37.2 ms / 55.8 ms / 68.7 ms | 2.5 ms |
+| 100% sampled (run 2) | 133 orders/s | 39.6 ms / 60.4 ms / 74.6 ms | 2.8 ms |
+| 10% sampled (run 3) | 136 orders/s | 37.1 ms / 56.0 ms / 70.5 ms | 2.3 ms |
+| off (run 4) | 175 orders/s | 33.9 ms / 52.7 ms / 67.2 ms | 2.0 ms |
+| 100% sampled (run 5) | 191 orders/s | 32.4 ms / 46.4 ms / 56.3 ms | 2.0 ms |
+
+The overhead is below the run-to-run noise of a shared VM: the two untraced runs differ by more (135 vs 175 orders/s)
+than traced and untraced runs do. About 18 spans per order, batched by the SDK and exported off the hot path, cost
+little next to six Postgres transactions and two 20 ms external calls. 10% sampling is still the sensible
+production default because the cost that grows is Jaeger's storage, not the services' CPU.
+
+Note that `docker compose up` defaults the demo's gateway and carrier failure rates to 10%, so a plain run shows a
+p95 near 500 ms: that is the retry backoff, visible in the order timelines. Set `PAYMENT_GATEWAY_FAILURE_RATE=0
+CARRIER_FAILURE_RATE=0` to reproduce the numbers above.
 
 Reproduce: `docker compose up -d --build`, then `CONSUMER_WORKERS=1 docker compose up -d` to compare, and
 `go run ./cmd/loadgen -n 1000 -c 32` (add `-rate 100` for a steady load, `-json` for machine-readable output).
@@ -370,6 +412,7 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | Area | What is covered |
 | --- | --- |
 | Saga | every transition including timeouts; ignored stale/duplicate events; a property test over 5,000 random sagas with duplicate and out-of-order replies (always terminates, compensates exactly what was done, never twice); a second property test over 5,000 sagas with arbitrarily delayed commands and replies and randomly firing deadlines, modelling the participants' tombstones (a cancelled order never holds stock, money or a shipment) |
+| Stuck orders | overdue / timed-out / idle classification and order, terminal and fresh orders excluded, limits, API parameter validation, dashboard join with pending dead letters |
 | Deadlines | scanner times out each state with the right compensations, batches with `SKIP LOCKED`, skips terminal and unexpired orders |
 | Participants | refund before charge voids it and refuses the late charge without calling the gateway; refund finds and returns a capture the service never recorded; gateway void and carrier cancel semantics |
 | Outbox | only committed rows are relayed, in order; stop-and-resume on publish failure; NOTIFY wake-up; crash-after-publish republish de-duplicated by JetStream; only one of two relays active; retention cleanup |
@@ -378,7 +421,7 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds |
 | Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order |
 | Metrics | hooks, route-pattern labels, `/metrics` output, scrape-time database gauges (and a broken database reported, not panicked on), alert rules and the Grafana dashboard only use exported metrics |
-| Tracing | propagation round trips (map and NATS headers), parent-based sampling, error status; the relay's publish span continues the enqueuing transaction's trace; the consumer's process span is a child of the producer; a whole saga (and a timed-out one) is one trace with no orphans; the dashboard forwards trace context |
+| Tracing | propagation round trips (map and NATS headers), parent-based sampling, error status; the relay's publish span continues the enqueuing transaction's trace; the consumer's process span is a child of the producer; a whole saga (and a timed-out one) is one trace with no orphans; a DLQ replay continues the order's trace and links the operator's request; the dashboard forwards trace context |
 | Load generator | percentiles, a full run against a fake API, rate limiting, timeouts |
 | Dashboard, dlqctl, migrations, config | proxying, DLQ actions and status codes, degraded upstream, CLI commands, concurrent migrations |
 
