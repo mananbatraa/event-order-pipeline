@@ -43,7 +43,7 @@ func SpansInTrace(traceID string) []sdktrace.ReadOnlySpan {
 func SpanAttr(s sdktrace.ReadOnlySpan, key string) string {
 	for _, kv := range s.Attributes() {
 		if kv.Key == attribute.Key(key) {
-			return kv.Value.Emit()
+			return kv.Value.String()
 		}
 	}
 	return ""
