@@ -1,0 +1,98 @@
+# promtool test rules deploy/prometheus/alerts_test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="eop", service="payment-service"}'
+        values: "1 1 0 0 0"
+      - series: 'eop_outbox_oldest_pending_seconds{service="order-service", schema="orders"}'
+        values: "0 40 100 160 220"
+      - series: 'eop_outbox_oldest_pending_seconds{service="payment-service", schema="payments"}'
+        values: "0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: EOPServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: eop, service: payment-service }
+            exp_annotations: { summary: "payment-service is not answering /metrics" }
+      - eval_time: 4m
+        alertname: EOPOutboxLagHigh
+        exp_alerts:
+          - exp_labels: { severity: critical, schema: orders }
+            exp_annotations: { summary: "Outbox orders is 3m 40s behind" }
+      - eval_time: 2m
+        alertname: EOPOutboxLagHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'eop_dead_letters{service="dashboard", status="pending"}'
+        values: "0 2 2 2 2 2 2 2"
+      - series: 'eop_orders_overdue{service="order-service"}'
+        values: "0 0 3 3 3 0"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: EOPDeadLettersPending
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "2 dead letters waiting for replay or discard"
+              runbook: "Inspect with dlqctl list or the dashboard; replay once the cause is fixed."
+      - eval_time: 4m
+        alertname: EOPOrdersOverdue
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations: { summary: "3 orders are past their saga deadline" }
+      - eval_time: 5m
+        alertname: EOPOrdersOverdue
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # 10 deliveries a minute, 4 of them retries: 40% retry ratio.
+      - series: 'eop_consumer_messages_total{service="payment-service", consumer="payment", subject="cmd.payment.charge", outcome="acked"}'
+        values: "0+6x30"
+      - series: 'eop_consumer_messages_total{service="payment-service", consumer="payment", subject="cmd.payment.charge", outcome="retried"}'
+        values: "0+4x30"
+      - series: 'eop_consumer_messages_total{service="inventory-service", consumer="inventory", subject="cmd.inventory.reserve", outcome="acked"}'
+        values: "0+10x30"
+      - series: 'eop_saga_timeouts_total{service="order-service", status="PAID"}'
+        values: "0+3x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EOPConsumerRetryRatioHigh
+        exp_alerts:
+          - exp_labels: { severity: warning, consumer: payment }
+            exp_annotations: { summary: "payment retries 40% of deliveries" }
+      - eval_time: 20m
+        alertname: EOPSagaTimeoutsElevated
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: "30 saga deadlines passed in 10 minutes; a participant is slow or down" }
+
+  - interval: 1m
+    input_series:
+      # Every completed order takes ~20s: all observations land in the 30s bucket.
+      - series: 'eop_order_duration_seconds_bucket{service="order-service", outcome="COMPLETED", le="10"}'
+        values: "0+0x30"
+      - series: 'eop_order_duration_seconds_bucket{service="order-service", outcome="COMPLETED", le="30"}'
+        values: "0+60x30"
+      - series: 'eop_order_duration_seconds_bucket{service="order-service", outcome="COMPLETED", le="+Inf"}'
+        values: "0+60x30"
+      - series: 'eop_db_scrape_error{service="order-service"}'
+        values: "0 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EOPOrderLatencyHigh
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: "p99 order completion time is 29.8s" }
+      - eval_time: 7m
+        alertname: EOPMetricsDatabaseErrors
+        exp_alerts:
+          - exp_labels: { severity: warning, service: order-service }
+            exp_annotations: { summary: "order-service cannot read database-backed metrics" }

@@ -1,0 +1,66 @@
+groups:
+  - name: event-order-pipeline
+    rules:
+      - alert: EOPServiceDown
+        expr: up{job="eop"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }} is not answering /metrics"
+
+      - alert: EOPOutboxLagHigh
+        # The oldest unpublished outbox row is old: the relay is stuck or the
+        # broker is down, so nothing downstream sees new state changes.
+        expr: max by (schema) (eop_outbox_oldest_pending_seconds) > 30
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Outbox {{ $labels.schema }} is {{ $value | humanizeDuration }} behind"
+
+      - alert: EOPDeadLettersPending
+        expr: max(eop_dead_letters{status="pending"}) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} dead letters waiting for replay or discard"
+          runbook: "Inspect with dlqctl list or the dashboard; replay once the cause is fixed."
+
+      - alert: EOPOrdersOverdue
+        # Orders past their deadline that the timeout scanner has not handled:
+        # the scanner is down or the order database is overloaded.
+        expr: max(eop_orders_overdue) > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} orders are past their saga deadline"
+
+      - alert: EOPSagaTimeoutsElevated
+        expr: sum(increase(eop_saga_timeouts_total[10m])) > 10
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanize }} saga deadlines passed in 10 minutes; a participant is slow or down"
+
+      - alert: EOPConsumerRetryRatioHigh
+        expr: |
+          sum by (consumer) (rate(eop_consumer_messages_total{outcome="retried"}[5m]))
+            / sum by (consumer) (rate(eop_consumer_messages_total[5m])) > 0.25
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.consumer }} retries {{ $value | humanizePercentage }} of deliveries"
+
+      - alert: EOPOrderLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(eop_order_duration_seconds_bucket{outcome="COMPLETED"}[5m]))) > 10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p99 order completion time is {{ $value | humanizeDuration }}"
+
+      - alert: EOPMetricsDatabaseErrors
+        expr: max by (service) (eop_db_scrape_error) == 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} cannot read database-backed metrics"

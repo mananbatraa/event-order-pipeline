@@ -47,4 +47,15 @@ for _ in $(seq 1 90); do
 done
 [ "$n" -ge 1 ] || { echo "FAIL: gateway-down order never reached the DLQ"; exit 1; }
 echo "ok   $id dead-lettered ($n pending)"
+
+# Every service exposes Prometheus metrics, and they agree with what happened.
+for port in 8080 8081 8082 8083 8090; do
+  body=$(curl -fsS "localhost:$port/metrics")
+  grep -q '^eop_' <<<"$body" || { echo "FAIL: no eop_ metrics on :$port"; exit 1; }
+done
+completed=$(curl -fsS "$API/metrics" | awk '$1 == "eop_orders{status=\"COMPLETED\"}" {print $2}')
+[ "${completed:-0}" -ge 1 ] || { echo "FAIL: eop_orders{status=COMPLETED} = ${completed:-missing}"; exit 1; }
+pending=$(curl -fsS "$DASH/metrics" | awk '$1 == "eop_dead_letters{status=\"pending\"}" {print $2}')
+[ "${pending:-0}" -ge 1 ] || { echo "FAIL: eop_dead_letters{status=pending} = ${pending:-missing}"; exit 1; }
+echo "ok   /metrics on every service (completed=$completed, dead letters pending=$pending)"
 echo "smoke test passed"
