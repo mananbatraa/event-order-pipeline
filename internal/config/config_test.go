@@ -61,3 +61,25 @@ func TestTypedGetters(t *testing.T) {
 		t.Error("bad float not reported")
 	}
 }
+
+func TestTracingSettings(t *testing.T) {
+	c := LoadCommon(FromMap(map[string]string{"DATABASE_URL": "x"}), "svc", ":1")
+	if c.OTLPEndpoint != "" || c.TraceSampleRatio != 1 {
+		t.Fatalf("tracing defaults: %q %v", c.OTLPEndpoint, c.TraceSampleRatio)
+	}
+	e := FromMap(map[string]string{"DATABASE_URL": "x", "OTEL_EXPORTER_OTLP_ENDPOINT": "http://jaeger:4318", "OTEL_TRACES_SAMPLER_ARG": "0.25"})
+	c = LoadCommon(e, "svc", ":1")
+	if e.Err() != nil || c.OTLPEndpoint != "http://jaeger:4318" || c.TraceSampleRatio != 0.25 {
+		t.Fatalf("tracing overrides: %+v %v", c, e.Err())
+	}
+	// The traces-specific endpoint wins over the generic one.
+	c = LoadCommon(FromMap(map[string]string{"DATABASE_URL": "x", "OTEL_EXPORTER_OTLP_ENDPOINT": "a:1", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "b:2"}), "svc", ":1")
+	if c.OTLPEndpoint != "b:2" {
+		t.Fatalf("endpoint = %q", c.OTLPEndpoint)
+	}
+	bad := FromMap(map[string]string{"DATABASE_URL": "x", "OTEL_TRACES_SAMPLER_ARG": "1.5"})
+	LoadCommon(bad, "svc", ":1")
+	if bad.Err() == nil || !strings.Contains(bad.Err().Error(), "OTEL_TRACES_SAMPLER_ARG") {
+		t.Fatalf("want sampler error, got %v", bad.Err())
+	}
+}

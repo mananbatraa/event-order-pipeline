@@ -134,6 +134,11 @@ type Common struct {
 	OutboxBatchSize    int
 	OutboxPollInterval time.Duration
 	OutboxRetention    time.Duration
+
+	// OTLPEndpoint is where traces are exported (OTLP/HTTP); empty disables
+	// export but keeps trace-context propagation.
+	OTLPEndpoint     string
+	TraceSampleRatio float64
 }
 
 // LoadCommon reads the shared settings.
@@ -152,6 +157,9 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 		OutboxBatchSize:     e.Int("OUTBOX_BATCH_SIZE", 100),
 		OutboxPollInterval:  e.Duration("OUTBOX_POLL_INTERVAL", time.Second),
 		OutboxRetention:     e.Duration("OUTBOX_RETENTION", 24*time.Hour),
+		OTLPEndpoint: e.String("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+			e.String("OTEL_EXPORTER_OTLP_ENDPOINT", "")),
+		TraceSampleRatio: e.Float("OTEL_TRACES_SAMPLER_ARG", 1),
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(e.String("LOG_LEVEL", "info"))); err != nil {
 		e.errs = append(e.errs, "LOG_LEVEL: "+err.Error())
@@ -164,6 +172,9 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 	}
 	if c.DBMaxConns < 1 {
 		e.errs = append(e.errs, "DB_MAX_CONNS must be at least 1")
+	}
+	if c.TraceSampleRatio < 0 || c.TraceSampleRatio > 1 {
+		e.errs = append(e.errs, "OTEL_TRACES_SAMPLER_ARG must be between 0 and 1")
 	}
 	if c.OutboxBatchSize < 1 {
 		e.errs = append(e.errs, "OUTBOX_BATCH_SIZE must be at least 1")

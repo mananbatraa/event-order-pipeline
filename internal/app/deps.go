@@ -18,6 +18,7 @@ import (
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 	"github.com/mananbatraa/event-order-pipeline/internal/outbox"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 // Deps are the connections a service needs.
@@ -28,14 +29,27 @@ type Deps struct {
 	JS      jetstream.JetStream
 	Log     *slog.Logger
 	Metrics *metrics.Metrics
+
+	shutdownTracing func(context.Context) error
 }
 
-// Setup connects to Postgres (migrating it) and NATS (ensuring the streams).
+// Setup configures tracing and connects to Postgres (migrating it) and NATS
+// (ensuring the streams).
 func Setup(ctx context.Context, cfg config.Common, log *slog.Logger) (*Deps, error) {
 	sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	shutdownTracing, err := tracing.Setup(sctx, tracing.Config{
+		ServiceName: cfg.ServiceName, Endpoint: cfg.OTLPEndpoint, SampleRatio: cfg.TraceSampleRatio,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if cfg.OTLPEndpoint != "" {
+		log.Info("tracing enabled", "otlp_endpoint", cfg.OTLPEndpoint, "sample_ratio", cfg.TraceSampleRatio)
+	}
 	pool, err := db.Open(sctx, cfg.DatabaseURL, cfg.DBMaxConns)
 	if err != nil {
+		_ = shutdownTracing(ctx)
 		return nil, err
 	}
 	if err := db.Migrate(sctx, pool); err != nil {
@@ -61,7 +75,7 @@ func Setup(ctx context.Context, cfg config.Common, log *slog.Logger) (*Deps, err
 		pool.Close()
 		return nil, err
 	}
-	return &Deps{Cfg: cfg, Pool: pool, NC: nc, JS: js, Log: log, Metrics: metrics.New()}, nil
+	return &Deps{Cfg: cfg, Pool: pool, NC: nc, JS: js, Log: log, Metrics: metrics.New(), shutdownTracing: shutdownTracing}, nil
 }
 
 // Close releases the connections.
@@ -71,6 +85,14 @@ func (d *Deps) Close() {
 	}
 	if d.Pool != nil {
 		d.Pool.Close()
+	}
+	if d.shutdownTracing != nil {
+		// Flush buffered spans; bounded so a dead collector cannot hang exit.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := d.shutdownTracing(ctx); err != nil {
+			d.Log.Warn("flush traces", "err", err)
+		}
 	}
 }
 
@@ -121,8 +143,8 @@ func (d *Deps) Checks() []Check {
 }
 
 // Observe exposes GET /metrics on mux (registering db for scrape-time
-// database gauges, unless nil) and returns mux wrapped with request metrics
-// and request logging.
+// database gauges, unless nil) and returns mux wrapped with request metrics,
+// request logging and server spans.
 func (d *Deps) Observe(mux *http.ServeMux, db *metrics.DBCollector) http.Handler {
 	if db != nil {
 		if db.Pool == nil {
@@ -134,5 +156,5 @@ func (d *Deps) Observe(mux *http.ServeMux, db *metrics.DBCollector) http.Handler
 		d.Metrics.Registry.MustRegister(db)
 	}
 	mux.Handle("GET /metrics", d.Metrics.Handler())
-	return d.Metrics.Instrument(LogRequests(d.Log, mux))
+	return Trace(d.Metrics.Instrument(LogRequests(d.Log, mux)))
 }
