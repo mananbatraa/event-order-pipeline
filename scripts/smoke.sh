@@ -48,6 +48,15 @@ done
 [ "$n" -ge 1 ] || { echo "FAIL: gateway-down order never reached the DLQ"; exit 1; }
 echo "ok   $id dead-lettered ($n pending)"
 
+# The dead-lettered order shows up as stuck, blocked by its dead letter.
+blocked=$(curl -fsS "$DASH/api/stuck?min_age=1ms" | python3 -c '
+import json, sys
+for o in json.load(sys.stdin)["orders"]:
+    if o["id"] == sys.argv[1]:
+        print(len(o["dead_letters"]))' "$id")
+[ "${blocked:-0}" -ge 1 ] || { echo "FAIL: $id not listed as stuck with its dead letter (${blocked:-absent})"; exit 1; }
+echo "ok   $id listed as stuck, blocked by $blocked dead letter(s)"
+
 # Every service exposes Prometheus metrics, and they agree with what happened.
 for port in 8080 8081 8082 8083 8090; do
   body=$(curl -fsS "localhost:$port/metrics")
