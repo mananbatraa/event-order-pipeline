@@ -15,8 +15,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 // Status of a dead letter.
@@ -203,9 +206,19 @@ func (s *Store) Get(ctx context.Context, id int64) (*DeadLetter, error) {
 // not dropped as a duplicate of the original publish; the envelope (and so
 // the consumer's inbox key) is unchanged, which is correct because the failed
 // attempt never committed.
-func (s *Store) Replay(ctx context.Context, id int64) (*DeadLetter, error) {
-	var out *DeadLetter
-	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+//
+// The replay is traced as a "dlq replay" span inside the order's own trace
+// (the trace context the dead letter was recorded with), so the order's trace
+// shows the failure, the replay and everything the replay caused. The
+// operator's request that triggered the replay is attached as a span link.
+func (s *Store) Replay(ctx context.Context, id int64) (out *DeadLetter, err error) {
+	var span trace.Span
+	defer func() {
+		if span != nil {
+			tracing.End(span, err)
+		}
+	}()
+	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		d, err := scan(tx.QueryRow(ctx, "SELECT "+columns+" FROM ops.dead_letters WHERE id = $1 FOR UPDATE", id))
 		if err != nil {
 			return err
@@ -222,8 +235,11 @@ func (s *Store) Replay(ctx context.Context, id int64) (*DeadLetter, error) {
 		if d.MessageID != nil {
 			base = d.MessageID.String()
 		}
-		if err := s.Publisher.Publish(ctx, d.OriginalSubject, fmt.Sprintf("%s:replay:%d", base, n), raw,
-			map[string]string{messaging.HeaderReplayCount: strconv.Itoa(n)}); err != nil {
+		msgID := fmt.Sprintf("%s:replay:%d", base, n)
+		var spanCtx context.Context
+		spanCtx, span = startReplaySpan(ctx, d, raw, msgID, n)
+		headers := tracing.Merge(spanCtx, map[string]string{messaging.HeaderReplayCount: strconv.Itoa(n)})
+		if err := s.Publisher.Publish(ctx, d.OriginalSubject, msgID, raw, headers); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE ops.dead_letters SET status = 'replayed', replay_count = $2, resolved_at = now() WHERE id = $1`, id, n); err != nil {
@@ -235,7 +251,40 @@ func (s *Store) Replay(ctx context.Context, id int64) (*DeadLetter, error) {
 		out = d
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// startReplaySpan starts the "dlq replay" producer span for the n-th replay
+// of d. Its parent is the trace context recorded with the dead letter (the
+// span that published the failed message); without one it falls back to the
+// caller's context. The caller's span, when there is one and it is not
+// already the parent, becomes a link.
+func startReplaySpan(ctx context.Context, d *DeadLetter, body []byte, msgID string, n int) (context.Context, trace.Span) {
+	attrs := append(tracing.MessageAttrs(d.OriginalSubject, msgID),
+		attribute.Int64("dlq.id", d.ID),
+		attribute.String("dlq.consumer", d.Consumer),
+		attribute.Int("dlq.replay_count", n),
+		attribute.Int("dlq.attempts", d.Attempts),
+	)
+	if env, err := messaging.Decode(body); err == nil {
+		attrs = append(attrs, tracing.OrderID(env.OrderID.String()))
+	}
+	opts := []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(attrs...)}
+	parent := ctx
+	orig := trace.SpanContextFromContext(tracing.Extract(context.Background(), tracing.CanonicalHeaders(d.Headers)))
+	if orig.IsValid() {
+		if caller := trace.SpanContextFromContext(ctx); caller.IsValid() {
+			opts = append(opts, trace.WithLinks(trace.Link{
+				SpanContext: caller,
+				Attributes:  []attribute.KeyValue{attribute.String("link.reason", "replay requested")},
+			}))
+		}
+		parent = trace.ContextWithRemoteSpanContext(ctx, orig)
+	}
+	return tracing.Tracer().Start(parent, "dlq replay", opts...)
 }
 
 // Discard marks a pending dead letter as handled without replaying it.

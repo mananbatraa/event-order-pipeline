@@ -140,6 +140,23 @@ func Merge(ctx context.Context, base map[string]string) map[string]string {
 	return out
 }
 
+// CanonicalHeaders returns headers with the W3C propagation keys
+// ("traceparent", "tracestate", "baggage") in the lower case the propagator
+// looks up. Headers that went through NATS come back canonicalised as
+// "Traceparent", which a plain map lookup would miss.
+func CanonicalHeaders(headers map[string]string) map[string]string {
+	out := make(map[string]string, len(headers))
+	for k, v := range headers {
+		switch lk := strings.ToLower(k); lk {
+		case "traceparent", "tracestate", "baggage":
+			out[lk] = v
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // TraceID returns the trace id carried by headers, or "".
 func TraceID(headers map[string]string) string {
 	sc := trace.SpanContextFromContext(Extract(context.Background(), headers))

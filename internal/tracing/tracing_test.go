@@ -134,3 +134,23 @@ func TestSetupWithEndpoint(t *testing.T) {
 		_ = shutdown(context.Background())
 	}
 }
+
+// Headers that went through NATS come back as "Traceparent"; after
+// CanonicalHeaders the propagator finds them, and other keys are untouched.
+func TestCanonicalHeaders(t *testing.T) {
+	tr, _ := newTracer(t, 1)
+	ctx, span := tr.Start(context.Background(), "x")
+	defer span.End()
+	tc := tracing.Inject(ctx)
+	h := map[string]string{"Traceparent": tc["traceparent"], "X-Dlq-Error": "boom"}
+	if tracing.TraceID(h) != "" {
+		t.Fatal("expected the capitalised key to be missed before canonicalising")
+	}
+	c := tracing.CanonicalHeaders(h)
+	if got := tracing.TraceID(c); got != span.SpanContext().TraceID().String() {
+		t.Fatalf("trace id = %q", got)
+	}
+	if c["X-Dlq-Error"] != "boom" || len(c) != 2 {
+		t.Fatalf("headers = %v", c)
+	}
+}

@@ -1,16 +1,20 @@
 package e2e
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/mananbatraa/event-order-pipeline/internal/consumer"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/payment"
 	"github.com/mananbatraa/event-order-pipeline/internal/saga"
 	"github.com/mananbatraa/event-order-pipeline/internal/testutil"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 // waitSpans waits until the order's trace holds every wanted span name and
@@ -109,5 +113,59 @@ func TestTimeoutJoinsOrderTrace(t *testing.T) {
 	d := p.deadLetter(messaging.CmdReserveInventory)
 	if got := d.Headers["Traceparent"] + d.Headers["traceparent"]; got == "" {
 		t.Fatalf("dead letter lost trace context: %v", d.Headers)
+	}
+}
+
+// A DLQ replay joins the order's trace: the "dlq replay" span is a child of
+// the span that published the failed message, links to the operator request
+// that asked for the replay, and the replayed processing (and the rest of the
+// saga it unblocks) is traced under it.
+func TestDLQReplayJoinsOrderTrace(t *testing.T) {
+	p := start(t, options{maxAttempts: 2})
+	p.gateway.SetFailureRate(1)
+	o := p.place(orderReq(payment.TokenOK, "US"))
+	d := p.deadLetter(messaging.CmdChargePayment)
+	p.gateway.SetFailureRate(0)
+
+	opCtx, op := tracing.Tracer().Start(context.Background(), "operator replay request")
+	if _, err := p.dlq.Replay(opCtx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	op.End()
+	p.waitStatus(o.ID, saga.Completed)
+	p.waitSpans(o.TraceID, "dlq replay", "process "+messaging.CmdScheduleShipment)
+
+	spans := testutil.SpansInTrace(o.TraceID)
+	byID := map[trace.SpanID]sdktrace.ReadOnlySpan{}
+	var replay sdktrace.ReadOnlySpan
+	for _, s := range spans {
+		byID[s.SpanContext().SpanID()] = s
+		if s.Name() == "dlq replay" {
+			replay = s
+		}
+	}
+	if parent, ok := byID[replay.Parent().SpanID()]; !ok || parent.Name() != "publish "+messaging.CmdChargePayment {
+		t.Errorf("dlq replay parent = %v, want the original charge publish span", replay.Parent().SpanID())
+	}
+	if l := replay.Links(); len(l) != 1 || l[0].SpanContext.SpanID() != op.SpanContext().SpanID() {
+		t.Errorf("dlq replay links = %+v, want the operator span", l)
+	}
+	if testutil.SpanAttr(replay, "order.id") != o.ID.String() || testutil.SpanAttr(replay, "dlq.consumer") != "payment" ||
+		testutil.SpanAttr(replay, "dlq.replay_count") != "1" {
+		t.Errorf("dlq replay attributes = %v", replay.Attributes())
+	}
+	var succeeded bool
+	for _, s := range spans {
+		if s.Name() == "process "+messaging.CmdChargePayment && s.Parent().SpanID() == replay.SpanContext().SpanID() {
+			succeeded = testutil.SpanAttr(s, "consumer.outcome") == string(consumer.Acked)
+		}
+	}
+	if !succeeded {
+		t.Error("no successful charge processing span under the dlq replay span")
+	}
+	// The operator's own trace holds only its span: the replay was not
+	// mis-parented into it.
+	if got := testutil.SpansInTrace(op.SpanContext().TraceID().String()); len(got) != 1 {
+		t.Errorf("operator trace has %d spans, want 1", len(got))
 	}
 }
