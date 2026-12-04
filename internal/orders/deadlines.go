@@ -10,10 +10,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/outbox"
 	"github.com/mananbatraa/event-order-pipeline/internal/saga"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 // Default saga deadlines.
@@ -161,6 +164,21 @@ func (s *TimeoutScanner) logger() *slog.Logger {
 	return s.Logger
 }
 
+// timeOut applies a timeout decision inside a span that joins the order's
+// own trace, so the compensations it sends show up under the same order.
+func (s *TimeoutScanner) timeOut(ctx context.Context, tx pgx.Tx, o *Order, dec saga.Decision) (err error) {
+	from := o.Status
+	ctx, span := tracing.Tracer().Start(tracing.Extract(ctx, o.traceContext), "saga timeout "+string(from),
+		trace.WithAttributes(tracing.OrderID(o.ID.String()), attribute.String("saga.from", string(from)),
+			attribute.String("saga.to", string(dec.Next.Status))))
+	defer func() { tracing.End(span, err) }()
+	cause, err := messaging.New(saga.Timeout, o.ID, map[string]string{"status": string(from)})
+	if err != nil {
+		return err
+	}
+	return applyDecision(ctx, tx, s.Deadlines, o, dec, cause, nil, true)
+}
+
 // ScanOnce times out one batch of expired orders in a single transaction
 // and returns how many it handled.
 func (s *TimeoutScanner) ScanOnce(ctx context.Context) (int, error) {
@@ -201,11 +219,7 @@ func (s *TimeoutScanner) ScanOnce(ctx context.Context) (int, error) {
 				continue
 			}
 			from := o.Status
-			cause, err := messaging.New(saga.Timeout, o.ID, map[string]string{"status": string(from)})
-			if err != nil {
-				return err
-			}
-			if err := applyDecision(ctx, tx, s.Deadlines, o, dec, cause, nil, true); err != nil {
+			if err := s.timeOut(ctx, tx, o, dec); err != nil {
 				return fmt.Errorf("time out order %s: %w", o.ID, err)
 			}
 			done = append(done, timedOut{o.ID, from, o.Status, o.CreatedAt})

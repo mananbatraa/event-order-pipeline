@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mananbatraa/event-order-pipeline/internal/app"
 	"github.com/mananbatraa/event-order-pipeline/internal/consumer"
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
 	"github.com/mananbatraa/event-order-pipeline/internal/inventory"
@@ -187,7 +188,8 @@ func start(t *testing.T, o options) *pipeline {
 
 	mux := http.NewServeMux()
 	(&orders.API{Store: p.store, Logger: log}).Register(mux)
-	p.api = httptest.NewServer(mux)
+	testutil.Spans() // record traces (shared by all tests; filtered by trace id)
+	p.api = httptest.NewServer(app.Trace(mux))
 	t.Cleanup(func() {
 		p.api.Close()
 		cancel()

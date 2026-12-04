@@ -13,13 +13,14 @@ import (
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/outbox"
 	"github.com/mananbatraa/event-order-pipeline/internal/saga"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 // Schema is the order service's Postgres schema.
 const Schema = "orders"
 
 const orderColumns = `id, customer_id, status, total_cents, currency, ship_country, payment_token,
-	COALESCE(failure_reason, ''), pending_compensations, version, created_at, updated_at, deadline_at, timeouts`
+	COALESCE(failure_reason, ''), pending_compensations, version, created_at, updated_at, deadline_at, timeouts, trace_context`
 
 // Store persists orders.
 type Store struct {
@@ -31,7 +32,7 @@ type Store struct {
 func scanOrder(row pgx.Row) (*Order, error) {
 	var o Order
 	err := row.Scan(&o.ID, &o.CustomerID, &o.Status, &o.TotalCents, &o.Currency, &o.ShipCountry, &o.PaymentToken,
-		&o.FailureReason, &o.PendingCompensations, &o.Version, &o.CreatedAt, &o.UpdatedAt, &o.DeadlineAt, &o.Timeouts)
+		&o.FailureReason, &o.PendingCompensations, &o.Version, &o.CreatedAt, &o.UpdatedAt, &o.DeadlineAt, &o.Timeouts, &o.traceContext)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -41,6 +42,7 @@ func scanOrder(row pgx.Row) (*Order, error) {
 	if o.PendingCompensations == nil {
 		o.PendingCompensations = []string{}
 	}
+	o.TraceID = tracing.TraceID(o.traceContext)
 	return &o, nil
 }
 
@@ -76,6 +78,10 @@ func (s *Store) PlaceOrder(ctx context.Context, req PlaceOrderRequest, idemKey s
 	}
 
 	id := uuid.New()
+	traceContext := tracing.Inject(ctx)
+	if traceContext == nil {
+		traceContext = map[string]string{}
+	}
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		var key, rh any
 		if idemKey != "" {
@@ -83,10 +89,10 @@ func (s *Store) PlaceOrder(ctx context.Context, req PlaceOrderRequest, idemKey s
 		}
 		start := saga.Start()
 		if _, err := tx.Exec(ctx, `INSERT INTO orders.orders
-			(id, customer_id, status, total_cents, currency, ship_country, payment_token, idempotency_key, request_hash, deadline_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			(id, customer_id, status, total_cents, currency, ship_country, payment_token, idempotency_key, request_hash, deadline_at, trace_context)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 			id, req.CustomerID, start.Next.Status, req.Total(), req.Currency, req.ShipCountry, req.PaymentToken, key, rh,
-			s.Deadlines.deadline(start.Next.Status)); err != nil {
+			s.Deadlines.deadline(start.Next.Status), traceContext); err != nil {
 			return err
 		}
 		for _, it := range req.Items {

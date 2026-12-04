@@ -21,22 +21,26 @@ import (
 
 // Order is an order and its saga state.
 type Order struct {
-	ID                   uuid.UUID      `json:"id"`
-	CustomerID           string         `json:"customer_id"`
-	Status               saga.Status    `json:"status"`
-	TotalCents           int64          `json:"total_cents"`
-	Currency             string         `json:"currency"`
-	ShipCountry          string         `json:"ship_country"`
-	PaymentToken         string         `json:"-"`
-	FailureReason        string         `json:"failure_reason,omitempty"`
-	PendingCompensations []string       `json:"pending_compensations"`
-	Version              int            `json:"version"`
-	CreatedAt            time.Time      `json:"created_at"`
-	UpdatedAt            time.Time      `json:"updated_at"`
-	DeadlineAt           *time.Time     `json:"deadline_at,omitempty"` // nil once terminal
-	Timeouts             int            `json:"timeouts"`              // deadlines that passed
-	Items                []Item         `json:"items"`
-	History              []HistoryEntry `json:"history,omitempty"`
+	ID                   uuid.UUID   `json:"id"`
+	CustomerID           string      `json:"customer_id"`
+	Status               saga.Status `json:"status"`
+	TotalCents           int64       `json:"total_cents"`
+	Currency             string      `json:"currency"`
+	ShipCountry          string      `json:"ship_country"`
+	PaymentToken         string      `json:"-"`
+	FailureReason        string      `json:"failure_reason,omitempty"`
+	PendingCompensations []string    `json:"pending_compensations"`
+	Version              int         `json:"version"`
+	CreatedAt            time.Time   `json:"created_at"`
+	UpdatedAt            time.Time   `json:"updated_at"`
+	DeadlineAt           *time.Time  `json:"deadline_at,omitempty"` // nil once terminal
+	Timeouts             int         `json:"timeouts"`              // deadlines that passed
+	// TraceID is the OpenTelemetry trace that follows this order through
+	// every service ("" when the placing request was not traced).
+	TraceID      string            `json:"trace_id,omitempty"`
+	traceContext map[string]string // W3C headers of the placing request
+	Items        []Item            `json:"items"`
+	History      []HistoryEntry    `json:"history,omitempty"`
 }
 
 // Item is one order line.
