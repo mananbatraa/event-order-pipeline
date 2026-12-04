@@ -4,6 +4,7 @@
 //	dlqctl show <id>
 //	dlqctl replay <id>... | dlqctl replay -all [-consumer payment]
 //	dlqctl discard <id>...
+//	dlqctl stuck [-min-age 30s] [-limit 20]
 package main
 
 import (
@@ -15,6 +16,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/mananbatraa/event-order-pipeline/internal/db"
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
+	"github.com/mananbatraa/event-order-pipeline/internal/orders"
 )
 
 const usage = `usage:
@@ -30,6 +33,7 @@ const usage = `usage:
   dlqctl show ID
   dlqctl replay ID... | -all [-consumer NAME]
   dlqctl discard ID...
+  dlqctl stuck [-min-age 30s] [-limit 20]
 
 environment: DATABASE_URL (required), NATS_URL (default nats://127.0.0.1:4222)`
 
@@ -77,6 +81,20 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 				d.DeadAt.Format(time.RFC3339), truncate(d.Error, 80))
 		}
 		return tw.Flush()
+	case "stuck":
+		fs := flag.NewFlagSet("stuck", flag.ContinueOnError)
+		minAge := fs.Duration("min-age", orders.DefaultStuckMinAge, "report orders without progress for this long")
+		limit := fs.Int("limit", 20, "max orders (at most 100)")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("stuck takes no arguments, got %q", fs.Args())
+		}
+		if *minAge <= 0 {
+			return errors.New("-min-age must be positive")
+		}
+		return printStuck(ctx, out, &orders.Store{Pool: pool}, store, orders.StuckFilter{MinAge: *minAge, Limit: *limit})
 	case "show":
 		ids, err := parseIDs(rest)
 		if err != nil || len(ids) != 1 {
@@ -160,6 +178,47 @@ func parseIDs(args []string) ([]int64, error) {
 	}
 	return ids, nil
 }
+
+// printStuck lists stuck orders, most urgent first, with the pending dead
+// letters that block each one: the same view as the dashboard's panel, for
+// an operator at a terminal. Replay the listed ids with dlqctl replay.
+func printStuck(ctx context.Context, out io.Writer, orderStore *orders.Store, dlqStore *dlq.Store, f orders.StuckFilter) error {
+	stuck, err := orderStore.Stuck(ctx, f)
+	if err != nil {
+		return err
+	}
+	pending, err := dlqStore.List(ctx, dlq.Filter{Status: dlq.StatusPending, Limit: 500})
+	if err != nil {
+		return err
+	}
+	byOrder := map[string][]string{}
+	for _, d := range pending {
+		if d.OrderID != nil {
+			k := d.OrderID.String()
+			byOrder[k] = append(byOrder[k], fmt.Sprintf("%d (%s)", d.ID, d.Consumer))
+		}
+	}
+	if len(stuck) == 0 {
+		_, err := fmt.Fprintln(out, "no stuck orders")
+		return err
+	}
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "ORDER\tSTATUS\tREASON\tIN STATE\tOVERDUE\tTIMEOUTS\tDEAD LETTERS")
+	for _, o := range stuck {
+		overdue, dead := "-", "-"
+		if o.OverdueSeconds > 0 {
+			overdue = seconds(o.OverdueSeconds)
+		}
+		if refs := byOrder[o.ID.String()]; len(refs) > 0 {
+			dead = strings.Join(refs, ", ")
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n", o.ID, o.Status, o.Reason, seconds(o.StuckForSeconds), overdue, o.Timeouts, dead)
+	}
+	return tw.Flush()
+}
+
+// seconds renders an age in whole seconds as a Go duration ("1m5s").
+func seconds(s float64) string { return (time.Duration(s) * time.Second).String() }
 
 func truncate(s string, n int) string {
 	if len(s) <= n {

@@ -70,3 +70,63 @@ func TestDLQCtl(t *testing.T) {
 		}
 	}
 }
+
+func TestDLQCtlStuck(t *testing.T) {
+	pool := testutil.NewDB(t)
+	ctx := context.Background()
+	t.Setenv("DATABASE_URL", pool.Config().ConnString())
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := run(ctx, args, &out)
+		return out.String(), err
+	}
+	if out, err := run("stuck"); err != nil || out != "no stuck orders\n" {
+		t.Fatalf("empty stuck: %v\n%q", err, out)
+	}
+
+	overdue, idle, done := uuid.New(), uuid.New(), uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO orders.orders (id, customer_id, status, total_cents, currency, ship_country, payment_token, deadline_at, updated_at, timeouts)
+		VALUES ($1, 'c', 'RESERVED', 1, 'USD', 'US', 't', now() - interval '90 seconds', now() - interval '2 minutes', 1),
+		       ($2, 'c', 'PENDING', 1, 'USD', 'US', 't', now() + interval '1 hour', now() - interval '45 seconds', 0),
+		       ($3, 'c', 'COMPLETED', 1, 'USD', 'US', 't', NULL, now() - interval '1 hour', 0)`, overdue, idle, done); err != nil {
+		t.Fatal(err)
+	}
+	env, _ := messaging.New(messaging.CmdChargePayment, overdue, messaging.ChargePayment{AmountCents: 5})
+	body, _ := env.Marshal()
+	if _, err := pool.Exec(ctx, `INSERT INTO ops.dead_letters (dlq_stream_seq, message_id, consumer, original_subject, body, error, attempts)
+		VALUES (7, $1, 'payment', $2, $3, 'gateway down', 5)`, env.ID, env.Type, body); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := run("stuck")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 3 || !strings.HasPrefix(lines[0], "ORDER") {
+		t.Fatalf("want header + 2 orders:\n%s", out)
+	}
+	// Overdue first, with its age, how far overdue and the dead letter that blocks it.
+	for _, want := range []string{overdue.String(), "RESERVED", "overdue", "2m0s", "1m30s", "1 (payment)"} {
+		if !strings.Contains(lines[1], want) {
+			t.Errorf("first row lacks %q: %s", want, lines[1])
+		}
+	}
+	for _, want := range []string{idle.String(), "PENDING", "no_progress", "45s"} {
+		if !strings.Contains(lines[2], want) {
+			t.Errorf("second row lacks %q: %s", want, lines[2])
+		}
+	}
+	if strings.Contains(out, done.String()) {
+		t.Errorf("completed order listed:\n%s", out)
+	}
+
+	if out, err = run("stuck", "-min-age", "1m", "-limit", "5"); err != nil || strings.Contains(out, idle.String()) || !strings.Contains(out, overdue.String()) {
+		t.Fatalf("stuck -min-age 1m: %v\n%s", err, out)
+	}
+	for _, bad := range [][]string{{"stuck", "-min-age", "0s"}, {"stuck", "-min-age", "soon"}, {"stuck", "extra"}} {
+		if _, err := run(bad...); err == nil {
+			t.Errorf("%v: expected error", bad)
+		}
+	}
+}
