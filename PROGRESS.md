@@ -93,8 +93,26 @@ Test status: `go test -race ./...` passes: 95 top-level tests (117 incl. subtest
 TestCanonicalHeaders, TestStuckOrders, TestStuckAPI, TestStuckJoinsDeadLetters; new tests run 5x without flakes.
 golangci-lint v2.15: 0 issues. Docker compose smoke test passes.
 
+## Run 5 — Dec 4, 4:40 PM (Phoenix)
+
+Done:
+- `dlqctl stuck [-min-age 30s] [-limit 20]`: the dashboard's stuck-orders panel for a terminal (reason, time in
+  state, how far overdue, timeouts, and the pending dead letters blocking each order). Smoke test runs it in compose.
+- `eop_orders_oldest_inflight_seconds` scrape-time gauge (age since creation of the oldest non-terminal order) and
+  alert `EOPOrderStuckInFlight` (> 10 min for 5m, runbook points at `dlqctl stuck`) with a promtool unit test;
+  "Oldest in-flight order" stat on the Grafana dashboard (top row is now five stats).
+- `scripts/observability-check.sh` + CI job `observability`: boots the monitoring profile, places an order and
+  requires its trace in Jaeger with spans from all four services (15 spans locally), every Prometheus target up
+  and all 9 alert rules loaded, Grafana dashboard provisioned with healthy Prometheus and Jaeger datasources.
+  `make observability-check`.
+- Smoke test fix: the DLQ wait counted any pending dead letter, so a rerun against a used stack checked the stuck
+  listing before the new order's own dead letter existed. It now waits for the order's own dead letter.
+
+Test status: `go test -race ./...` passes: 96 top-level tests (118 incl. subtests); new TestDLQCtlStuck, in-flight
+gauge assertions in TestDBCollector. golangci-lint v2.15: 0 issues. Locally (monitoring profile): smoke test and
+observability check both pass.
+
 ## Next steps
 
-1. CI job that boots the monitoring profile and asserts an order's trace reaches Jaeger (query its HTTP API).
-2. `dlqctl stuck` command mirroring the dashboard panel; Prometheus alert on stuck-for-too-long if not covered.
-3. Final run (Dec 4, 10:40 PM): polish, README review, ALL TESTS PASSING line.
+1. Final run (Dec 4, 10:40 PM): polish pass, README review, refresh screenshots if the dashboard changed visibly,
+   ALL TESTS PASSING line.

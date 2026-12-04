@@ -175,7 +175,14 @@ longest overdue first), **timed out** (a deadline already fired, so the order is
 (no transition for `min_age`, default 30 s). Each carries `stuck_reason`, `stuck_for_seconds` and
 `overdue_seconds`, measured on the database clock like the timeout scanner. The dashboard's panel joins every
 stuck order with its pending dead letters (dead letters expose the `order_id` from their envelope), which is
-usually the answer to "why", and offers Replay right there.
+usually the answer to "why", and offers Replay right there. The same view from a terminal:
+
+```console
+$ docker compose exec dashboard dlqctl stuck -min-age 10s
+ORDER                                 STATUS    REASON       IN STATE  OVERDUE  TIMEOUTS  DEAD LETTERS
+73f180e4-0bf6-43b4-b551-41c6266cbb4b  RESERVED  no_progress  6s        -        0         1 (payment)
+$ docker compose exec dashboard dlqctl replay 1
+```
 
 ### HTTP API (order-service)
 
@@ -237,14 +244,19 @@ in Postgres is read at scrape time, so it survives restarts and is correct with 
 | `eop_orders_placed_total`, `eop_orders{status}` | counter, gauge | orders accepted; orders per saga state |
 | `eop_saga_transitions_total{from,to,event}` | counter | every committed transition |
 | `eop_saga_timeouts_total{status}`, `eop_orders_overdue` | counter, gauge | deadlines that passed; expired orders not yet handled |
+| `eop_orders_oldest_inflight_seconds` | gauge (scrape-time) | age of the oldest order not yet COMPLETED or CANCELLED |
 | `eop_order_duration_seconds{outcome}` | histogram | placement to COMPLETED / CANCELLED |
 | `eop_dead_letters{status}` | gauge (scrape-time) | DLQ pending / replayed / discarded |
 | `eop_http_requests_total{route,code}`, `eop_http_request_seconds{route}` | counter, histogram | by ServeMux pattern, so ids do not explode cardinality |
 
-[`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) has eight alerts (service down, outbox lag over 30s,
-pending dead letters, overdue orders, saga timeouts, consumer retry ratio over 25%, p99 order latency over 10s,
+[`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) has nine alerts (service down, outbox lag over 30s,
+pending dead letters, overdue orders, an order in flight for over 10 minutes, saga timeouts, consumer retry ratio over 25%, p99 order latency over 10s,
 metrics database errors). [`alerts_test.yml`](deploy/prometheus/alerts_test.yml) unit-tests each one with
 `promtool test rules` in CI, and a Go test fails if an alert reads a metric no service exports.
+
+Deadlines finish every order within minutes, even through compensation, so `EOPOrderStuckInFlight` catches what
+they cannot: an order parked behind a dead-lettered message that needs an operator. Its runbook points at
+`dlqctl stuck`.
 
 ### Tracing: one order, one trace
 
@@ -303,7 +315,7 @@ dashboard: the `dlq replay` span (with a link to the operator's request) continu
 
 `make up-observability` provisions Prometheus and Jaeger datasources and the
 [pipeline dashboard](deploy/grafana/dashboards/pipeline.json): throughput and end-to-end latency percentiles,
-orders by saga state, transitions, timeouts and compensations, consumer outcomes, handler latency and retry ratio,
+the oldest in-flight order, orders by saga state, transitions, timeouts and compensations, consumer outcomes, handler latency and retry ratio,
 outbox throughput, backlog and lag, dead letters, and HTTP rate and latency by route. A Go test checks the dashboard
 JSON, its datasource ids, and that every query uses a metric the services export.
 
@@ -423,10 +435,15 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | Metrics | hooks, route-pattern labels, `/metrics` output, scrape-time database gauges (and a broken database reported, not panicked on), alert rules and the Grafana dashboard only use exported metrics |
 | Tracing | propagation round trips (map and NATS headers), parent-based sampling, error status; the relay's publish span continues the enqueuing transaction's trace; the consumer's process span is a child of the producer; a whole saga (and a timed-out one) is one trace with no orphans; a DLQ replay continues the order's trace and links the operator's request; the dashboard forwards trace context |
 | Load generator | percentiles, a full run against a fake API, rate limiting, timeouts |
-| Dashboard, dlqctl, migrations, config | proxying, DLQ actions and status codes, degraded upstream, CLI commands, concurrent migrations |
+| Dashboard, dlqctl, migrations, config | proxying, DLQ actions and status codes, degraded upstream, CLI commands (`stuck` lists the urgent order first with its blocking dead letter), concurrent migrations |
 
 CI runs lint, the full suite with the race detector against Postgres 16, `promtool` config checks and alert-rule
-unit tests, and a `docker compose` smoke test of every saga path and every service's `/metrics`.
+unit tests, a `docker compose` smoke test of every saga path, the stuck listing (API and `dlqctl stuck`) and every
+service's `/metrics`, and an observability job that boots the monitoring profile and runs
+[`scripts/observability-check.sh`](scripts/observability-check.sh): one order's trace must reach Jaeger with spans
+from all four services, every Prometheus target must be up with every alert rule loaded, and Grafana must have the
+dashboard and healthy Prometheus and Jaeger datasources. Run it locally with `make up-observability` then
+`make observability-check`.
 
 ## Project layout
 
