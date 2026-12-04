@@ -12,10 +12,12 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/mananbatraa/event-order-pipeline/internal/app"
 	"github.com/mananbatraa/event-order-pipeline/internal/dashboard"
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/testutil"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 type upstream struct {
@@ -178,5 +180,32 @@ func TestUpstreamDown(t *testing.T) {
 	}
 	if code, _ := call(t, http.MethodGet, srv.URL+"/api/chaos/payment", "", nil); code != http.StatusNotImplemented {
 		t.Fatalf("chaos without URL: %d", code)
+	}
+}
+
+func TestConfigAndTracePropagation(t *testing.T) {
+	testutil.Spans()
+	pool := testutil.NewDB(t)
+	ns := testutil.StartNATS(t)
+	up := &upstream{}
+	upSrv := httptest.NewServer(up)
+	t.Cleanup(upSrv.Close)
+	d := &dashboard.Server{DLQ: &dlq.Store{Pool: pool, Publisher: messaging.Publisher{JS: ns.JS}}, OrdersURL: upSrv.URL, TraceUIURL: "http://jaeger:16686/"}
+	srv := httptest.NewServer(app.Trace(d.Handler()))
+	t.Cleanup(srv.Close)
+
+	if code, out := call(t, http.MethodGet, srv.URL+"/api/config", "", nil); code != 200 || out["trace_ui_url"] != "http://jaeger:16686" {
+		t.Fatalf("config: %d %v", code, out)
+	}
+	// A traced request into the dashboard reaches the order service with
+	// the same trace id.
+	ctx, span := tracing.Tracer().Start(context.Background(), "browser")
+	tp := tracing.Inject(ctx)
+	span.End()
+	call(t, http.MethodPost, srv.URL+"/api/orders", `{}`, tp)
+	r, _ := up.last()
+	got := tracing.TraceID(map[string]string{"traceparent": r.Header.Get("Traceparent")})
+	if got != span.SpanContext().TraceID().String() {
+		t.Fatalf("upstream trace %q, want %s", got, span.SpanContext().TraceID())
 	}
 }

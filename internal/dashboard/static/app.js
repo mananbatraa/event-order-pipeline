@@ -4,6 +4,7 @@ const STATUSES = ["PENDING", "RESERVED", "PAID", "COMPLETED", "COMPENSATING", "C
 const SKUS = ["SKU-KEYBOARD", "SKU-MOUSE", "SKU-MONITOR", "SKU-LAPTOP", "SKU-HEADSET"];
 const $ = (sel) => document.querySelector(sel);
 let selected = null;
+let traceUI = "";
 
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
@@ -70,6 +71,11 @@ async function refreshDetail() {
       el("dt", {}, "Total"), el("dd", {}, money(o.total_cents, o.currency)),
       ...(o.failure_reason ? [el("dt", {}, "Reason"), el("dd", {}, o.failure_reason)] : []),
       ...(o.pending_compensations.length ? [el("dt", {}, "Awaiting"), el("dd", {}, o.pending_compensations.join(", "))] : []),
+      ...(o.deadline_at ? [el("dt", {}, "Deadline"), el("dd", {}, new Date(o.deadline_at).toLocaleTimeString())] : []),
+      ...(o.timeouts ? [el("dt", {}, "Timeouts"), el("dd", {}, String(o.timeouts))] : []),
+      ...(o.trace_id ? [el("dt", {}, "Trace"), el("dd", {}, traceUI
+        ? el("a", { href: `${traceUI}/trace/${o.trace_id}`, target: "_blank", rel: "noopener" }, o.trace_id.slice(0, 16) + "…")
+        : el("code", {}, o.trace_id))] : []),
     ),
     el("ol", { class: "timeline" }, ...(o.history || []).map((h) => {
       const ignored = (h.detail || "").startsWith("ignored:");
@@ -159,5 +165,6 @@ $("#status-filter").addEventListener("change", refreshOrders);
 $("#dlq-filter").addEventListener("change", refreshDLQ);
 document.querySelectorAll("[data-scenario]").forEach((b) => b.addEventListener("click", () => place(b.dataset.scenario)));
 initChaos();
+api("/api/config").then((c) => { traceUI = c.trace_ui_url || ""; }).catch(() => {});
 refreshAll();
 setInterval(refreshAll, 2000);

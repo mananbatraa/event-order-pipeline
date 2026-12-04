@@ -17,7 +17,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/mananbatraa/event-order-pipeline/internal/app"
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
@@ -34,12 +37,17 @@ type Server struct {
 	Client          *http.Client
 	Logger          *slog.Logger
 	Checks          []app.Check // readiness probes for /readyz
+	// TraceUIURL is the Jaeger UI base URL; when set, order timelines link
+	// to the order's trace.
+	TraceUIURL string
 }
 
 // Handler returns the dashboard routes.
 func (s *Server) Handler() http.Handler {
 	if s.Client == nil {
-		s.Client = &http.Client{Timeout: 5 * time.Second}
+		// Proxied calls carry trace context, so an order placed from the
+		// dashboard is traced from the dashboard's request onwards.
+		s.Client = &http.Client{Timeout: 5 * time.Second, Transport: otelhttp.NewTransport(http.DefaultTransport)}
 	}
 	if s.Logger == nil {
 		s.Logger = slog.Default()
@@ -71,6 +79,9 @@ func (s *Server) Handler() http.Handler {
 			hdr["Idempotency-Key"] = k
 		}
 		s.proxy(w, r, http.MethodPost, s.OrdersURL+"/v1/orders", body, hdr)
+	})
+	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, _ *http.Request) {
+		app.WriteJSON(w, http.StatusOK, map[string]string{"trace_ui_url": strings.TrimSuffix(s.TraceUIURL, "/")})
 	})
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/dlq", s.listDLQ)

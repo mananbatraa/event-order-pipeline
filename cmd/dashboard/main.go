@@ -21,6 +21,7 @@ func run(ctx context.Context) error {
 	cfg := config.LoadCommon(env, "dashboard", ":8090")
 	ordersURL := env.String("ORDER_SERVICE_URL", "http://127.0.0.1:8080")
 	paymentURL := env.String("PAYMENT_SERVICE_URL", "http://127.0.0.1:8082")
+	traceUI := env.String("TRACE_UI_URL", "")
 	if err := env.Err(); err != nil {
 		return err
 	}
@@ -32,7 +33,7 @@ func run(ctx context.Context) error {
 	defer deps.Close()
 
 	store := &dlq.Store{Pool: deps.Pool, Publisher: messaging.Publisher{JS: deps.JS}}
-	srv := &dashboard.Server{DLQ: store, OrdersURL: ordersURL, PaymentAdminURL: paymentURL, Logger: log, Checks: deps.Checks()}
+	srv := &dashboard.Server{DLQ: store, OrdersURL: ordersURL, PaymentAdminURL: paymentURL, Logger: log, Checks: deps.Checks(), TraceUIURL: traceUI}
 	rec := &dlq.Recorder{Pool: deps.Pool, JS: deps.JS, Logger: log}
 	mux := http.NewServeMux()
 	mux.Handle("/", srv.Handler())
