@@ -11,8 +11,10 @@ correct when the network, the broker and third parties misbehave:
   leave **tombstones** so a late command (still retrying, or replayed from the DLQ) cannot take money or stock
   for an order that was already cancelled
 - **Order-keyed consumer workers**: parallel across orders, strictly ordered within one order (4.3x throughput)
-- **Prometheus metrics** on every service, **alert rules with promtool unit tests**, and a **load generator**
-  with benchmark results below
+- **OpenTelemetry tracing: one trace per order** across all four services, carried through the outbox rows,
+  NATS headers and the saga timeout scanner, exported over OTLP to **Jaeger**
+- **Prometheus metrics** on every service, a provisioned **Grafana dashboard**, **alert rules with promtool unit
+  tests**, and a **load generator** with benchmark results below
 - A **web dashboard** showing live order states, per-order saga timelines and the DLQ
 - Tests against **real Postgres and an embedded JetStream server**, including **chaos tests** where every message is
   delivered twice, the payment gateway and carrier fail 30% of the time, and deadlines fire while messages are
@@ -55,6 +57,8 @@ flowchart LR
     DASH -->|replay| PIPE
     DASH -->|reads orders via API| API
     PROM[(Prometheus<br/>alert rules)] -.->|scrapes /metrics| OS & INV & PAY & SHIP & DASH
+    OS & INV & PAY & SHIP & DASH -.->|OTLP spans| JAEGER[(Jaeger)]
+    GRAF[Grafana] -.-> PROM & JAEGER
 ```
 
 Every service owns one Postgres schema (`orders`, `inventory`, `payments`, `shipping`, `ops`) and never touches
@@ -127,7 +131,7 @@ interleavings, and `TestChaosWithDeadlines` against the real pipeline.
 docker compose up -d --build     # Postgres, NATS, 4 services, dashboard
 open http://localhost:8090       # dashboard
 ./scripts/smoke.sh               # one order down every saga path + one into the DLQ, checks /metrics
-docker compose --profile monitoring up -d   # + Prometheus with the alert rules on :9090
+make up-observability             # + Prometheus :9090, Grafana :3000, Jaeger :16686, tracing on
 go run ./cmd/loadgen -n 2000 -c 32          # load test: throughput and end-to-end latency
 ```
 
@@ -200,6 +204,9 @@ All services read environment variables:
 | `CARRIER_FAILURE_RATE` | `0` (compose: `0.1`) | simulated transient carrier failures |
 | `UNSERVICEABLE_COUNTRIES` | `AQ` | countries no carrier serves |
 | `ORDER_SERVICE_URL`, `PAYMENT_SERVICE_URL` | localhost | dashboard upstreams |
+| `TRACE_UI_URL` | empty | dashboard: Jaeger UI base URL; order timelines link to their trace |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`) | empty | OTLP/HTTP collector, e.g. `http://jaeger:4318`; empty = no export, context still propagated |
+| `OTEL_TRACES_SAMPLER_ARG` | `1` | fraction of new orders traced (parent-based: an order is traced whole or not at all) |
 
 Every service migrates the database on startup under an advisory lock, and creates the JetStream streams if they
 are missing, so the start order does not matter.
@@ -227,6 +234,62 @@ in Postgres is read at scrape time, so it survives restarts and is correct with 
 pending dead letters, overdue orders, saga timeouts, consumer retry ratio over 25%, p99 order latency over 10s,
 metrics database errors). [`alerts_test.yml`](deploy/prometheus/alerts_test.yml) unit-tests each one with
 `promtool test rules` in CI, and a Go test fails if an alert reads a metric no service exports.
+
+### Tracing: one order, one trace
+
+The interesting part of tracing an event-driven system is that the work is asynchronous twice over: a message is
+written to the outbox inside a business transaction and only published later by the relay, then handled later still
+by a consumer. The trace context has to survive both hops.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as order API
+    participant DB as outbox row
+    participant R as relay
+    participant N as NATS
+    participant P as participant
+    C->>API: POST /v1/orders (server span)
+    API->>DB: INSERT ... headers = {traceparent}
+    Note over DB: same transaction as the order
+    R->>DB: SELECT unpublished
+    R->>N: publish span (child of the API span),<br/>its own traceparent in the NATS headers
+    N->>P: process span (child of publish)
+    P->>DB: handler enqueues its reply with the process span's context
+```
+
+- `outbox.Enqueue` stores the caller's W3C `traceparent` in the outbox row's `headers` column, so it commits (or
+  rolls back) with the business data.
+- The relay starts a **producer span** per row, parented to that stored context, and publishes with the producer
+  span's own context in the NATS headers.
+- The consumer runner starts a **consumer span** from the message headers; the handler runs inside it, so whatever
+  it enqueues continues the chain. Attempts, outcome (acked / retried / dead-lettered), order id and stream sequence
+  are span attributes, and logs carry `trace_id`.
+- The order row keeps the placing request's context, so a **saga timeout** fired by the background scanner (no
+  incoming message to continue) still joins the order's trace, with the compensations it sends under it.
+- Dead letters keep their headers, so a replayed message lands in the original trace.
+- Sampling is parent-based on a trace-id ratio, so an order is traced end to end or not at all.
+
+`TestOrderSagaIsOneTrace` places an order through the traced API and asserts that every publish and process span of
+all four services shares the order's trace id with exactly one root and no orphan parents;
+`TestTimeoutJoinsOrderTrace` does the same for a timed-out order. The dashboard shows each order's trace id and,
+with `TRACE_UI_URL` set, links to it in Jaeger.
+
+![Jaeger trace of a cancelled order](docs/jaeger-trace.png)
+
+*One order to AQ (no carrier): reserve, charge, the shipping failure, then refund and release, across four services.*
+
+### Grafana
+
+`make up-observability` provisions Prometheus and Jaeger datasources and the
+[pipeline dashboard](deploy/grafana/dashboards/pipeline.json): throughput and end-to-end latency percentiles,
+orders by saga state, transitions, timeouts and compensations, consumer outcomes, handler latency and retry ratio,
+outbox throughput, backlog and lag, dead letters, and HTTP rate and latency by route. A Go test checks the dashboard
+JSON, its datasource ids, and that every query uses a metric the services export.
+
+![Grafana dashboard under load](docs/grafana.png)
+
+*40 orders/s plus a stream of orders that fail shipping and compensate, with 10% simulated gateway and carrier failures.*
 
 ## Benchmarks
 
@@ -314,7 +377,8 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order |
 | End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds |
 | Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order |
-| Metrics | hooks, route-pattern labels, `/metrics` output, scrape-time database gauges (and a broken database reported, not panicked on), alert rules only use exported metrics |
+| Metrics | hooks, route-pattern labels, `/metrics` output, scrape-time database gauges (and a broken database reported, not panicked on), alert rules and the Grafana dashboard only use exported metrics |
+| Tracing | propagation round trips (map and NATS headers), parent-based sampling, error status; the relay's publish span continues the enqueuing transaction's trace; the consumer's process span is a child of the producer; a whole saga (and a timed-out one) is one trace with no orphans; the dashboard forwards trace context |
 | Load generator | percentiles, a full run against a fake API, rate limiting, timeouts |
 | Dashboard, dlqctl, migrations, config | proxying, DLQ actions and status codes, degraded upstream, CLI commands, concurrent migrations |
 
@@ -334,6 +398,7 @@ internal/outbox          transactional outbox + relay
 internal/inbox           idempotent message processing
 internal/consumer        JetStream consumer runner: order-keyed workers, backoff, retries, DLQ
 internal/metrics         Prometheus registry, hooks, scrape-time database collector
+internal/tracing         OpenTelemetry setup, W3C propagation through outbox rows and NATS headers
 internal/loadgen         load generator
 internal/dlq             DLQ recorder, replay/discard
 internal/dashboard       dashboard API + embedded UI
@@ -341,4 +406,5 @@ internal/messaging       envelope, subjects, contracts, JetStream setup
 internal/db              pool, embedded migrations
 internal/e2e             whole-pipeline tests
 deploy/prometheus        scrape config, alert rules, promtool rule tests
+deploy/grafana           datasource + dashboard provisioning, pipeline dashboard
 ```
