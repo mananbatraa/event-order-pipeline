@@ -20,6 +20,8 @@ var (
 		"Orders by saga status.", []string{"status"}, nil)
 	overdueDesc = prometheus.NewDesc(Namespace+"_orders_overdue",
 		"Non-terminal orders whose deadline has passed but which the timeout scanner has not handled yet.", nil, nil)
+	oldestInflightDesc = prometheus.NewDesc(Namespace+"_orders_oldest_inflight_seconds",
+		"Age since creation of the oldest order not yet COMPLETED or CANCELLED (0 when none): how long the worst order has been in flight.", nil, nil)
 	deadLettersDesc = prometheus.NewDesc(Namespace+"_dead_letters",
 		"Recorded dead letters by status (pending, replayed, discarded).", []string{"status"}, nil)
 	scrapeErrorDesc = prometheus.NewDesc(Namespace+"_db_scrape_error",
@@ -42,6 +44,7 @@ func (c *DBCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- outboxAgeDesc
 	ch <- ordersDesc
 	ch <- overdueDesc
+	ch <- oldestInflightDesc
 	ch <- deadLettersDesc
 	ch <- scrapeErrorDesc
 }
@@ -80,11 +83,14 @@ func (c *DBCollector) Collect(ch chan<- prometheus.Metric) {
 		c.collectGroups(ctx, ch, ordersDesc, "SELECT status, count(*) FROM orders.orders GROUP BY status",
 			[]string{"PENDING", "RESERVED", "PAID", "COMPLETED", "COMPENSATING", "CANCELLED"}, fail)
 		var overdue int64
-		if err := c.Pool.QueryRow(ctx, `SELECT count(*) FROM orders.orders WHERE deadline_at < now()
-			AND status NOT IN ('COMPLETED', 'CANCELLED')`).Scan(&overdue); err != nil {
-			fail("overdue orders", err)
+		var oldest float64
+		if err := c.Pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE deadline_at < now()),
+			COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8
+			FROM orders.orders WHERE status NOT IN ('COMPLETED', 'CANCELLED')`).Scan(&overdue, &oldest); err != nil {
+			fail("in-flight orders", err)
 		} else {
 			ch <- prometheus.MustNewConstMetric(overdueDesc, prometheus.GaugeValue, float64(overdue))
+			ch <- prometheus.MustNewConstMetric(oldestInflightDesc, prometheus.GaugeValue, oldest)
 		}
 	}
 	if c.DeadLetters {

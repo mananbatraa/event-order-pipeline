@@ -53,6 +53,27 @@ tests:
 
   - interval: 1m
     input_series:
+      # One order stays in flight from minute 0 (age grows 60 s a minute)
+      # until minute 20, when it completes and the gauge drops to 0.
+      - series: 'eop_orders_oldest_inflight_seconds{service="order-service"}'
+        values: "0+60x19 0x10"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: EOPOrderStuckInFlight
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: EOPOrderStuckInFlight
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "An order has been in flight for 16m 0s"
+              runbook: "dlqctl stuck shows it with its pending dead letters; replay them once the cause is fixed."
+      - eval_time: 25m
+        alertname: EOPOrderStuckInFlight
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
       # 10 deliveries a minute, 4 of them retries: 40% retry ratio.
       - series: 'eop_consumer_messages_total{service="payment-service", consumer="payment", subject="cmd.payment.charge", outcome="acked"}'
         values: "0+6x30"

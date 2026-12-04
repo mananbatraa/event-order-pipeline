@@ -34,6 +34,17 @@ groups:
         annotations:
           summary: "{{ $value }} orders are past their saga deadline"
 
+      - alert: EOPOrderStuckInFlight
+        # Deadlines move every order to a terminal state within minutes, even
+        # through compensation. One still in flight after 10 minutes is waiting
+        # on an operator: usually a dead-lettered compensation.
+        expr: max(eop_orders_oldest_inflight_seconds) > 600
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "An order has been in flight for {{ $value | humanizeDuration }}"
+          runbook: "dlqctl stuck shows it with its pending dead letters; replay them once the cause is fixed."
+
       - alert: EOPSagaTimeoutsElevated
         expr: sum(increase(eop_saga_timeouts_total[10m])) > 10
         for: 5m

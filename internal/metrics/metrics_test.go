@@ -94,6 +94,11 @@ func TestDBCollector(t *testing.T) {
 		       ($2, 'c', 'COMPLETED', 1, 'USD', 'US', 't', NULL)`, uuid.New(), uuid.New()); err != nil {
 		t.Fatal(err)
 	}
+	// An older completed order must not count as in flight.
+	if _, err := pool.Exec(ctx, `UPDATE orders.orders SET created_at = now() - interval '90 seconds' WHERE status = 'RESERVED';
+		UPDATE orders.orders SET created_at = now() - interval '1 hour' WHERE status = 'COMPLETED'`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pool.Exec(ctx, `INSERT INTO ops.dead_letters (dlq_stream_seq, consumer, original_subject, body, error, attempts)
 		VALUES (1, 'payment', 'cmd.payment.charge', '\x7b7d', 'boom', 5)`); err != nil {
 		t.Fatal(err)
@@ -128,6 +133,15 @@ eop_db_scrape_error 0
 		"eop_dead_letters", "eop_orders", "eop_orders_overdue", "eop_outbox_pending", "eop_db_scrape_error"); err != nil {
 		t.Fatal(err)
 	}
+	// The in-flight gauge reports the oldest non-terminal order's age.
+	inflight, err := testutil.CollectAndFormat(c, expfmt.TypeTextPlain, "eop_orders_oldest_inflight_seconds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(inflight), "eop_orders_oldest_inflight_seconds 9") {
+		t.Fatalf("in-flight gauge:\n%s", inflight)
+	}
+
 	// The relay lag gauge reports the oldest pending row's age.
 	ages, err := testutil.CollectAndFormat(c, expfmt.TypeTextPlain, "eop_outbox_oldest_pending_seconds")
 	if err != nil {
