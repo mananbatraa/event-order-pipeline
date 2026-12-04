@@ -23,8 +23,8 @@ import (
 type upstream struct {
 	stuck string // body for /v1/orders/stuck
 	mu    sync.Mutex
-	reqs []*http.Request
-	body []string
+	reqs  []*http.Request
+	body  []string
 }
 
 func (u *upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
