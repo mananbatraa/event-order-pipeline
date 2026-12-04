@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -22,6 +23,7 @@ type API struct {
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/orders", a.place)
 	mux.HandleFunc("GET /v1/orders", a.list)
+	mux.HandleFunc("GET /v1/orders/stuck", a.stuck)
 	mux.HandleFunc("GET /v1/orders/{id}", a.get)
 	mux.HandleFunc("GET /v1/stats", a.stats)
 }
@@ -107,4 +109,31 @@ func (a *API) stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	app.WriteJSON(w, http.StatusOK, map[string]any{"orders_by_status": counts})
+}
+
+func (a *API) stuck(w http.ResponseWriter, r *http.Request) {
+	var f StuckFilter
+	if v := r.URL.Query().Get("min_age"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 || d > 24*time.Hour {
+			app.WriteError(w, http.StatusBadRequest, "min_age must be a duration between 0 and 24h, like 30s")
+			return
+		}
+		f.MinAge = d
+	}
+	if l := r.URL.Query().Get("limit"); l != "" {
+		n, err := strconv.Atoi(l)
+		if err != nil || n < 1 || n > 100 {
+			app.WriteError(w, http.StatusBadRequest, "limit must be 1-100")
+			return
+		}
+		f.Limit = n
+	}
+	list, err := a.Store.Stuck(r.Context(), f)
+	if err != nil {
+		a.Logger.Error("stuck orders", "err", err)
+		app.WriteError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	app.WriteJSON(w, http.StatusOK, map[string]any{"orders": list})
 }

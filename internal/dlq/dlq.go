@@ -46,6 +46,7 @@ type DeadLetter struct {
 	ID              int64             `json:"id"`
 	DLQStreamSeq    uint64            `json:"dlq_stream_seq"`
 	MessageID       *uuid.UUID        `json:"message_id,omitempty"`
+	OrderID         *uuid.UUID        `json:"order_id,omitempty"` // from the message envelope
 	Consumer        string            `json:"consumer"`
 	OriginalSubject string            `json:"original_subject"`
 	Body            json.RawMessage   `json:"body"`
@@ -164,6 +165,9 @@ func scan(row pgx.Row) (*DeadLetter, error) {
 		return nil, err
 	}
 	d.DLQStreamSeq = uint64(seq) //nolint:gosec // sequences are positive
+	if env, err := messaging.Decode(body); err == nil {
+		d.OrderID = &env.OrderID
+	}
 	if json.Valid(body) {
 		d.Body = body
 	} else {
