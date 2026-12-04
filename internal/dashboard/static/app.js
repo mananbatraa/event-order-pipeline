@@ -86,14 +86,42 @@ async function refreshDetail() {
   );
 }
 
+const dur = (sec) => sec < 60 ? `${Math.round(sec)}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s` : `${(sec / 3600).toFixed(1)}h`;
+const WHY = {
+  overdue: (o) => `deadline passed ${dur(o.overdue_seconds)} ago`,
+  timed_out: (o) => `timed out ${o.timeouts}×, compensating`,
+  no_progress: () => "no progress",
+};
+
+async function resolveDeadLetter(id, what) {
+  try { await api(`/api/dlq/${id}/${what}`, { method: "POST" }); toast(`Dead letter #${id} ${what === "replay" ? "replayed" : "discarded"}.`); }
+  catch (e) { toast(`Could not ${what} #${id}: ${e.message}`); }
+  refreshAll();
+}
+
+async function refreshStuck() {
+  const { orders } = await api("/api/stuck?min_age=30s&limit=20");
+  $("#stuck").replaceChildren(...orders.map((o) => el("tr", {
+    class: "clickable" + (o.id === selected ? " selected" : ""),
+    onclick: (ev) => { if (ev.target.closest("button")) return; selected = o.id; refreshDetail(); refreshStuck(); },
+  },
+    el("td", {}, el("code", {}, o.id.slice(0, 8))),
+    el("td", {}, pill(o.status)),
+    el("td", { class: o.stuck_reason === "overdue" ? "err" : "" }, (WHY[o.stuck_reason] || (() => o.stuck_reason))(o)),
+    el("td", { class: "num" }, dur(o.stuck_for_seconds)),
+    el("td", {}, o.dead_letters.length
+      ? el("span", { class: "controls" }, ...o.dead_letters.map((d) => el("button", {
+        class: "primary", title: `${d.original_subject}: ${d.error}`, onclick: () => resolveDeadLetter(d.id, "replay"),
+      }, `Replay #${d.id} (${d.consumer})`)))
+      : el("span", { class: "muted" }, o.pending_compensations.length ? `awaiting ${o.pending_compensations.join(", ")}` : "—")),
+  )));
+  if (!orders.length) $("#stuck").append(el("tr", {}, el("td", { colspan: "5", class: "muted" }, "Nothing stuck.")));
+}
+
 async function refreshDLQ() {
   const st = $("#dlq-filter").value;
   const { dead_letters: rows } = await api("/api/dlq" + (st ? `?status=${st}` : "?status="));
-  const act = (id, what) => async () => {
-    try { await api(`/api/dlq/${id}/${what}`, { method: "POST" }); toast(`Dead letter #${id} ${what === "replay" ? "replayed" : "discarded"}.`); }
-    catch (e) { toast(`Could not ${what} #${id}: ${e.message}`); }
-    refreshAll();
-  };
+  const act = (id, what) => () => resolveDeadLetter(id, what);
   $("#dlq").replaceChildren(...rows.map((d) => el("tr", {},
     el("td", { class: "num" }, String(d.id)),
     el("td", {}, d.consumer),
@@ -142,7 +170,7 @@ async function place(name) {
 
 async function refreshAll() {
   try {
-    await Promise.all([refreshStats(), refreshOrders(), refreshDLQ(), refreshDetail()]);
+    await Promise.all([refreshStats(), refreshStuck(), refreshOrders(), refreshDLQ(), refreshDetail()]);
     $("#conn").textContent = "live"; $("#conn").className = "pill s-COMPLETED";
   } catch (e) {
     $("#conn").textContent = "disconnected"; $("#conn").className = "pill s-CANCELLED";

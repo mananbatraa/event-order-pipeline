@@ -21,7 +21,8 @@ import (
 )
 
 type upstream struct {
-	mu   sync.Mutex
+	stuck string // body for /v1/orders/stuck
+	mu    sync.Mutex
 	reqs []*http.Request
 	body []string
 }
@@ -31,6 +32,7 @@ func (u *upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
 	u.reqs = append(u.reqs, r)
 	u.body = append(u.body, string(b))
+	stuck := u.stuck
 	u.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	switch {
@@ -39,6 +41,8 @@ func (u *upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/v1/orders" && r.Method == http.MethodPost:
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"id":"abc"}`))
+	case r.URL.Path == "/v1/orders/stuck" && stuck != "":
+		_, _ = w.Write([]byte(stuck))
 	case r.URL.Path == "/admin/gateway":
 		_, _ = w.Write([]byte(`{"failure_rate":0.5}`))
 	case strings.HasPrefix(r.URL.Path, "/v1/orders/missing"):
@@ -167,12 +171,54 @@ func TestStatsAndDLQActions(t *testing.T) {
 	}
 }
 
+// Stuck orders come from the order service, joined with the pending dead
+// letters of each order.
+func TestStuckJoinsDeadLetters(t *testing.T) {
+	srv, up, store := setup(t)
+	pending, err := store.List(context.Background(), dlq.Filter{Status: dlq.StatusPending})
+	if err != nil || len(pending) != 2 || pending[0].OrderID == nil {
+		t.Fatalf("pending = %+v %v", pending, err)
+	}
+	orderID := pending[0].OrderID.String()
+	if err := store.Discard(context.Background(), pending[0].ID); err != nil { // only pending ones are listed
+		t.Fatal(err)
+	}
+	up.mu.Lock()
+	up.stuck = `{"orders":[{"id":"` + orderID + `","status":"RESERVED","stuck_reason":"overdue"},{"id":"` + uuid.NewString() + `","status":"PENDING"}]}`
+	up.mu.Unlock()
+
+	code, out := call(t, http.MethodGet, srv.URL+"/api/stuck?min_age=10s&limit=5&other=x", "", nil)
+	if code != 200 {
+		t.Fatalf("stuck: %d %v", code, out)
+	}
+	r, _ := up.last()
+	if r.URL.Path != "/v1/orders/stuck" || r.URL.Query().Get("min_age") != "10s" || r.URL.Query().Get("limit") != "5" || r.URL.Query().Has("other") {
+		t.Fatalf("forwarded %s?%s", r.URL.Path, r.URL.RawQuery)
+	}
+	orders := out["orders"].([]any)
+	first, second := orders[0].(map[string]any), orders[1].(map[string]any)
+	dl := first["dead_letters"].([]any)
+	if first["stuck_reason"] != "overdue" || len(dl) != 1 {
+		t.Fatalf("first = %v", first)
+	}
+	ref := dl[0].(map[string]any)
+	if ref["id"] != float64(pending[1].ID) || ref["consumer"] != "payment" || ref["original_subject"] != messaging.CmdChargePayment || ref["error"] != "boom" {
+		t.Fatalf("dead letter ref = %v", ref)
+	}
+	if l := second["dead_letters"].([]any); len(l) != 0 {
+		t.Fatalf("unrelated order got dead letters %v", l)
+	}
+}
+
 func TestUpstreamDown(t *testing.T) {
 	pool := testutil.NewDB(t)
 	srv := httptest.NewServer((&dashboard.Server{DLQ: &dlq.Store{Pool: pool}, OrdersURL: "http://127.0.0.1:1"}).Handler())
 	defer srv.Close()
 	if code, _ := call(t, http.MethodGet, srv.URL+"/api/orders", "", nil); code != http.StatusBadGateway {
 		t.Fatalf("orders: %d", code)
+	}
+	if code, _ := call(t, http.MethodGet, srv.URL+"/api/stuck", "", nil); code != http.StatusBadGateway {
+		t.Fatalf("stuck: %d", code)
 	}
 	code, out := call(t, http.MethodGet, srv.URL+"/api/stats", "", nil)
 	if code != 200 || out["orders_error"] == nil || out["dead_letters"] == nil {

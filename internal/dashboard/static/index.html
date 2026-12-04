@@ -33,6 +33,19 @@
     <p id="toast" class="toast" role="status"></p>
   </section>
 
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Stuck orders</h2>
+      <span class="muted">overdue, timed out, or no progress for 30s</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Order</th><th>Status</th><th>Why</th><th>In state for</th><th>Blocked by</th></tr></thead>
+        <tbody id="stuck"></tbody>
+      </table>
+    </div>
+  </section>
+
   <div class="grid">
     <section class="panel">
       <div class="panel-head">

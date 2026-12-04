@@ -83,6 +83,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, _ *http.Request) {
 		app.WriteJSON(w, http.StatusOK, map[string]string{"trace_ui_url": strings.TrimSuffix(s.TraceUIURL, "/")})
 	})
+	mux.HandleFunc("GET /api/stuck", s.stuck)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/dlq", s.listDLQ)
 	mux.HandleFunc("POST /api/dlq/{id}/replay", s.resolveDLQ(true))
@@ -168,6 +169,57 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	out["dead_letters"] = counts
 	app.WriteJSON(w, http.StatusOK, out)
+}
+
+// stuck lists the order service's stuck orders, each with the pending dead
+// letters that belong to it: usually the reason it is stuck, and what to
+// replay to unstick it.
+func (s *Server) stuck(w http.ResponseWriter, r *http.Request) {
+	q := url.Values{}
+	for _, k := range []string{"min_age", "limit"} {
+		if v := r.URL.Query().Get(k); v != "" {
+			q.Set(k, v)
+		}
+	}
+	var body struct {
+		Orders []map[string]any `json:"orders"`
+	}
+	if err := s.fetchJSON(r.Context(), s.OrdersURL+"/v1/orders/stuck?"+q.Encode(), &body); err != nil {
+		s.Logger.Warn("stuck orders", "err", err)
+		app.WriteError(w, http.StatusBadGateway, "order service unavailable")
+		return
+	}
+	pending, err := s.DLQ.List(r.Context(), dlq.Filter{Status: dlq.StatusPending, Limit: 500})
+	if err != nil {
+		s.Logger.Error("list dlq", "err", err)
+		app.WriteError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	type ref struct {
+		ID       int64  `json:"id"`
+		Consumer string `json:"consumer"`
+		Subject  string `json:"original_subject"`
+		Error    string `json:"error"`
+	}
+	byOrder := map[string][]ref{}
+	for _, d := range pending {
+		if d.OrderID != nil {
+			k := d.OrderID.String()
+			byOrder[k] = append(byOrder[k], ref{d.ID, d.Consumer, d.OriginalSubject, d.Error})
+		}
+	}
+	if body.Orders == nil {
+		body.Orders = []map[string]any{}
+	}
+	for _, o := range body.Orders {
+		id, _ := o["id"].(string)
+		refs := byOrder[id]
+		if refs == nil {
+			refs = []ref{}
+		}
+		o["dead_letters"] = refs
+	}
+	app.WriteJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) listDLQ(w http.ResponseWriter, r *http.Request) {
