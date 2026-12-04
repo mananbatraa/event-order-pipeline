@@ -50,10 +50,34 @@ Sandbox notes: Docker Hub returns 429; `docker pull mirror.gcr.io/library/postgr
 `mirror.gcr.io/prom/prometheus:v3.5.0`) works, then `docker tag` to the compose names. Stop the local Postgres
 (port 5432) before `docker compose up`.
 
+## Run 3 — Dec 3, 10:40 PM (Phoenix)
+
+Done:
+- `internal/tracing`: OTLP/HTTP exporter (`OTEL_EXPORTER_OTLP_ENDPOINT` / `..._TRACES_ENDPOINT`), parent-based
+  ratio sampler (`OTEL_TRACES_SAMPLER_ARG`), W3C propagation helpers for map and NATS headers. Without an endpoint
+  nothing is exported but context still propagates.
+- One trace per order: `outbox.Enqueue` stores the caller's traceparent in the row headers; the relay starts a
+  producer span per row and publishes its own context; the consumer runner starts a consumer span from the NATS
+  headers (attempt, outcome, order id, stream seq; `trace_id` in logs). HTTP server spans via otelhttp (route
+  pattern names; probes and /metrics not traced). Migration 0005 `orders.trace_context` so the timeout scanner's
+  `saga timeout <STATE>` span joins the order's trace. Order JSON has `trace_id`.
+- Dashboard: shows trace id, deadline and timeouts per order; links to Jaeger when `TRACE_UI_URL` is set;
+  proxied calls carry trace context (otelhttp transport).
+- Grafana 12.1 provisioning (Prometheus + Jaeger datasources) and a 22-panel pipeline dashboard;
+  Go test validates JSON, datasource uids and that every query uses exported metrics.
+- Compose monitoring profile: Jaeger 2.11 + Grafana; `make up-observability`.
+- README: tracing section with sequence diagram, Grafana section, docs/jaeger-trace.png and docs/grafana.png
+  from the real stack at 44 orders/s.
+
+Test status: `go test -race ./...` passes: 90 top-level tests (new: 7 tracing unit, outbox/consumer/dashboard
+propagation, 2 e2e trace tests, Grafana dashboard, tracing config). e2e trace tests run 3x without flakes.
+golangci-lint v2.15: 0 issues. Docker compose smoke test passes with tracing on; Jaeger shows all four services
+in one trace per order.
+
 ## Next steps
 
-1. OpenTelemetry trace propagation through envelope headers (traceparent), one trace per order across services.
-2. Grafana dashboard provisioned in the monitoring profile (throughput, latency, outbox lag, DLQ, timeouts) and a
-   screenshot under load for the README.
-3. Dashboard UI: show deadline / timeout count per order and a "stuck orders" panel.
-4. Final run (Dec 4, 10:40 PM): polish, re-run benchmarks if anything changed, README review.
+1. Re-run the benchmark with tracing on (sample ratio 1 and 0.1) and add the overhead to the README table.
+2. Dashboard UI: a "stuck orders" panel (overdue / compensating longest).
+3. DLQ replay: a "dlq replay" span linked to the original trace; CI job that boots the monitoring profile and
+   asserts a trace reaches Jaeger.
+4. Final run (Dec 4, 10:40 PM): polish, README review, ALL TESTS PASSING line.
