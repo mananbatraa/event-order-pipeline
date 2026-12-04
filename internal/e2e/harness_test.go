@@ -43,6 +43,7 @@ type options struct {
 	// (chosen by order id) fail transiently this many times before it is
 	// handled, so those orders' steps take far longer than the others'.
 	slowOrders int
+	workers    int // consumer workers per service (default 4)
 }
 
 // faults makes handlers fail transiently for chosen message types, so a
@@ -114,6 +115,9 @@ func start(t *testing.T, o options) *pipeline {
 	if o.maxAttempts == 0 {
 		o.maxAttempts = 4
 	}
+	if o.workers == 0 {
+		o.workers = 4
+	}
 	pool := testutil.NewDB(t)
 	ns := testutil.StartNATS(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -141,7 +145,7 @@ func start(t *testing.T, o options) *pipeline {
 	runner := func(name string, filters []string, h consumer.Handler) func(context.Context) error {
 		r := &consumer.Runner{
 			JS: ns.JS, Name: name, FilterSubjects: filters, Handler: p.faults.wrap(h), MaxAttempts: o.maxAttempts,
-			Backoff: consumer.Backoff{Base: 5 * time.Millisecond, Max: 50 * time.Millisecond}, HandlerTimeout: 5 * time.Second, Logger: log,
+			Backoff: consumer.Backoff{Base: 5 * time.Millisecond, Max: 50 * time.Millisecond}, HandlerTimeout: 5 * time.Second, Logger: log, Workers: o.workers,
 			OnOutcome: m.ConsumerHook(name),
 		}
 		return r.Run
