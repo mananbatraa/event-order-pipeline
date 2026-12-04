@@ -6,10 +6,17 @@ correct when the network, the broker and third parties misbehave:
 - **Transactional outbox** in Postgres, relayed to **NATS JetStream** (LISTEN/NOTIFY wake-ups, ordered, single active relay)
 - **Idempotent consumers** through a per-service **inbox** table, plus broker-side de-duplication
 - **Retries with exponential backoff and jitter**, then a **dead-letter queue** with a **replay tool** (`dlqctl`) and dashboard buttons
-- An **orchestrated saga** with **compensations**: release stock, refund payment
+- An **orchestrated saga** with **compensations**: release stock, refund payment, cancel shipment
+- **Saga deadlines**: a timeout scanner compensates orders stuck on a slow or dead participant, and compensations
+  leave **tombstones** so a late command (still retrying, or replayed from the DLQ) cannot take money or stock
+  for an order that was already cancelled
+- **Order-keyed consumer workers**: parallel across orders, strictly ordered within one order (4.3x throughput)
+- **Prometheus metrics** on every service, **alert rules with promtool unit tests**, and a **load generator**
+  with benchmark results below
 - A **web dashboard** showing live order states, per-order saga timelines and the DLQ
-- Tests against **real Postgres and an embedded JetStream server**, including a **chaos test** where every message is
-  delivered twice and the payment gateway and carrier fail 30% of the time
+- Tests against **real Postgres and an embedded JetStream server**, including **chaos tests** where every message is
+  delivered twice, the payment gateway and carrier fail 30% of the time, and deadlines fire while messages are
+  still being retried
 
 ![Dashboard](docs/dashboard.png)
 
@@ -25,6 +32,7 @@ flowchart LR
     subgraph OS[order-service]
         API[HTTP API] --> ODB[(orders schema<br/>orders + outbox + inbox)]
         SAGA[Saga orchestrator] --> ODB
+        TO[Timeout scanner] --> ODB
         ORELAY[Outbox relay]
     end
 
@@ -46,6 +54,7 @@ flowchart LR
     DLQS --> DASH[dashboard<br/>DLQ recorder]
     DASH -->|replay| PIPE
     DASH -->|reads orders via API| API
+    PROM[(Prometheus<br/>alert rules)] -.->|scrapes /metrics| OS & INV & PAY & SHIP & DASH
 ```
 
 Every service owns one Postgres schema (`orders`, `inventory`, `payments`, `shipping`, `ops`) and never touches
@@ -63,6 +72,10 @@ stateDiagram-v2
     RESERVED --> COMPENSATING: payment.failed / release stock
     PAID --> COMPLETED: shipping.scheduled
     PAID --> COMPENSATING: shipping.failed / refund + release
+    PENDING --> COMPENSATING: deadline / release
+    RESERVED --> COMPENSATING: deadline / refund + release
+    PAID --> COMPENSATING: deadline / cancel shipment + refund + release
+    COMPENSATING --> COMPENSATING: deadline / re-send outstanding
     COMPENSATING --> CANCELLED: all compensations confirmed
     COMPLETED --> [*]
     CANCELLED --> [*]
@@ -72,6 +85,30 @@ The state machine (`internal/saga`) is pure: `Apply(state, event) -> (next state
 locks the order row, applies the event, writes the new state, a history entry and the resulting commands to the
 outbox, and records the event in its inbox, all in one transaction. Events that do not fit the current state
 (a late reply, a replayed message) are recorded in the order's history as `ignored` and change nothing.
+
+### Deadlines and late commands
+
+A saga that waits forever on a participant is an outage that never pages anyone: stock stays reserved and the
+customer never hears back. Every non-terminal order therefore carries a `deadline_at`
+(`SAGA_STEP_TIMEOUT`, default 60s, per forward step; `SAGA_COMPENSATION_TIMEOUT`, default 30s, while
+compensating). The order service's timeout scanner claims expired orders with `FOR UPDATE SKIP LOCKED` (safe with
+several replicas; the orchestrator locks the same row, so a timeout and a reply never interleave) and applies a
+`saga.timeout` event through the same code path as participant replies.
+
+Giving up is the easy part. The hard part is that the step being waited for **may still happen**: its command may
+be in a retry backoff, or parked in the DLQ and replayed by an operator an hour later. So a timeout compensates the
+step it was waiting for too, and every compensation that finds nothing to undo records that it ran:
+
+| Late command | Compensation that ran first | What the participant does |
+| --- | --- | --- |
+| `cmd.inventory.reserve` | release found no reservation, stored a `released` tombstone | replies `inventory.rejected` (`order_cancelled`); no stock taken |
+| `cmd.payment.charge` | refund found no payment: **voided** the charge at the gateway (like cancelling a payment intent) and stored a `voided` tombstone | the gateway declines the key, the service replies `payment.failed`; no money taken. If the gateway had already captured (the service crashed before recording it), the void reports the capture and the refund returns it |
+| `cmd.shipping.schedule` | cancel found no shipment: cancelled the carrier key, stored a `cancelled` tombstone | replies `shipping.failed`; nothing booked |
+
+The saga ignores those late replies because the order is already compensating or cancelled. A compensation can
+never be abandoned, so a stuck `COMPENSATING` order re-sends its outstanding (idempotent) compensations at each
+deadline until they are confirmed. `TestSagaTimeoutProperties` checks this against 5,000 randomized
+interleavings, and `TestChaosWithDeadlines` against the real pipeline.
 
 ### Message flow and delivery guarantees
 
@@ -89,7 +126,9 @@ outbox, and records the event in its inbox, all in one transaction. Events that 
 ```bash
 docker compose up -d --build     # Postgres, NATS, 4 services, dashboard
 open http://localhost:8090       # dashboard
-./scripts/smoke.sh               # one order down every saga path + one into the DLQ
+./scripts/smoke.sh               # one order down every saga path + one into the DLQ, checks /metrics
+docker compose --profile monitoring up -d   # + Prometheus with the alert rules on :9090
+go run ./cmd/loadgen -n 2000 -c 32          # load test: throughput and end-to-end latency
 ```
 
 Place an order directly:
@@ -151,6 +190,11 @@ All services read environment variables:
 | `HANDLER_TIMEOUT` | `10s` | per-message handler deadline |
 | `OUTBOX_BATCH_SIZE` / `OUTBOX_POLL_INTERVAL` | `100` / `1s` | relay batch size; fallback poll when no NOTIFY arrives |
 | `OUTBOX_RETENTION` | `24h` | how long published outbox rows are kept |
+| `CONSUMER_WORKERS` | `8` | concurrent handlers per consumer, sharded by order id |
+| `DB_MAX_CONNS` | `20` | Postgres pool size per service |
+| `SAGA_STEP_TIMEOUT` | `60s` | order-service: how long a forward step may wait before the saga compensates |
+| `SAGA_COMPENSATION_TIMEOUT` | `30s` | order-service: how long before outstanding compensations are re-sent |
+| `SAGA_SCAN_INTERVAL` | `1s` | order-service: how often the timeout scanner runs |
 | `PAYMENT_GATEWAY_FAILURE_RATE` | `0` (compose: `0.1`) | simulated transient gateway failures |
 | `PAYMENT_LIMIT_CENTS` | `500000` | charges above this are declined |
 | `CARRIER_FAILURE_RATE` | `0` (compose: `0.1`) | simulated transient carrier failures |
@@ -159,6 +203,63 @@ All services read environment variables:
 
 Every service migrates the database on startup under an advisory lock, and creates the JetStream streams if they
 are missing, so the start order does not matter.
+
+## Observability
+
+Every service serves `GET /metrics` (Prometheus format). Counters and histograms are updated where things happen,
+and saga metrics only after the transaction commits, so a retried attempt is never counted twice. State that lives
+in Postgres is read at scrape time, so it survives restarts and is correct with several replicas.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `eop_consumer_messages_total{consumer,subject,outcome}` | counter | deliveries acked, retried or dead-lettered |
+| `eop_consumer_handle_seconds{consumer,outcome}` | histogram | time per delivery |
+| `eop_outbox_published_total{schema}` | counter | rows relayed to JetStream |
+| `eop_outbox_pending{schema}`, `eop_outbox_oldest_pending_seconds{schema}` | gauge (scrape-time) | relay backlog and lag |
+| `eop_orders_placed_total`, `eop_orders{status}` | counter, gauge | orders accepted; orders per saga state |
+| `eop_saga_transitions_total{from,to,event}` | counter | every committed transition |
+| `eop_saga_timeouts_total{status}`, `eop_orders_overdue` | counter, gauge | deadlines that passed; expired orders not yet handled |
+| `eop_order_duration_seconds{outcome}` | histogram | placement to COMPLETED / CANCELLED |
+| `eop_dead_letters{status}` | gauge (scrape-time) | DLQ pending / replayed / discarded |
+| `eop_http_requests_total{route,code}`, `eop_http_request_seconds{route}` | counter, histogram | by ServeMux pattern, so ids do not explode cardinality |
+
+[`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) has eight alerts (service down, outbox lag over 30s,
+pending dead letters, overdue orders, saga timeouts, consumer retry ratio over 25%, p99 order latency over 10s,
+metrics database errors). [`alerts_test.yml`](deploy/prometheus/alerts_test.yml) unit-tests each one with
+`promtool test rules` in CI, and a Go test fails if an alert reads a metric no service exports.
+
+## Benchmarks
+
+`cmd/loadgen` places orders concurrently and measures end-to-end latency from each order's own timestamps
+(`created_at` to the terminal transition), so polling does not distort it. Setup: the whole compose stack
+(Postgres, NATS, five services) plus the load generator on one 4-vCPU sandbox VM, simulated gateway latency 20 ms
+per call, failure rates 0 unless stated.
+
+| Run | Consumer workers | Saga throughput | End-to-end p50 / p95 / p99 |
+| --- | --- | --- | --- |
+| 1,000 orders as fast as the API accepts them (900-1,100/s) | 1 | 41 orders/s | 12.3 s / 22.3 s / 23.2 s |
+| same | **8** | **177 orders/s** | 2.7 s / 4.3 s / 4.5 s |
+| 2,000 orders, burst | 8 | 155 orders/s | 7.3 s / 10.4 s / 10.5 s |
+| 2,000 orders, burst | 16 | 149 orders/s | 6.7 s / 10.5 s / 10.9 s |
+| 2,000 orders, burst, 10% transient gateway and carrier failures | 8 | 111 orders/s | 7.9 s / 11.1 s / 11.3 s |
+| steady 100 orders/s for 15 s | 8 | 99 orders/s | **36 ms / 55 ms / 73 ms** |
+| steady 30 orders/s for 20 s | 1 | 30 orders/s | 34 ms / 40 ms / 46 ms |
+
+What the numbers say:
+
+- With one handler per consumer, the payment service is the bottleneck: each charge waits 20 ms on the gateway,
+  so one consumer tops out near 45 orders/s. Sharding by order id lets eight charges wait at once and lifts
+  throughput 4.3x without giving up per-order ordering.
+- Beyond 8 workers nothing improves: the box is CPU-bound (load average 5 on 4 vCPUs, with Postgres, NATS, five
+  services and the load generator sharing it). On separate machines the next limit would be the hot
+  `SKU-STICKER` stock row and the orders-table writes.
+- Burst latency is queueing: the API accepts orders 5x faster than the saga finishes them. Below saturation an
+  order completes three saga steps (six messages, six transactions, two outbox hops each) in about 36 ms, most of
+  it the two 20 ms external calls.
+- Transient failures cost throughput (retries with backoff) but no orders: all 2,000 completed.
+
+Reproduce: `docker compose up -d --build`, then `CONSUMER_WORKERS=1 docker compose up -d` to compare, and
+`go run ./cmd/loadgen -n 1000 -c 32` (add `-rate 100` for a steady load, `-json` for machine-readable output).
 
 ## Design decisions
 
@@ -181,7 +282,15 @@ are missing, so the start order does not matter.
 - **Business failures are events, infrastructure failures are retries.** A declined card is a normal
   `payment.failed` event that the saga compensates; a gateway timeout is retried with backoff and ends in the DLQ.
   Retrying a decline would never succeed, and compensating a timeout would cancel orders that would have gone through.
-- **Shipping is the pivot.** It has no compensation of its own, so it runs last, after stock and money are secured.
+- **Shipping runs last.** Booking is the step most expensive to undo, so it runs after stock and money are
+  secured; a shipping *failure* only needs refund and release. Cancelling a booking exists only for the timeout
+  case, where the saga cannot know whether the booking happened.
+- **Timeouts compensate the unknown step too.** After a deadline the saga cannot tell "never happened" from "will
+  happen later", so it undoes both, and participants turn an undo-before-do into a tombstone. This is cheaper and
+  safer than asking each participant for status before compensating, which races with the late command anyway.
+- **Parallel, but ordered per order.** Consumers shard deliveries across workers by order id (FNV hash), the same
+  per-key ordering a Kafka partition gives, without partitions. Different orders never wait for each other;
+  one order's messages are handled in delivery order (retries can still reorder them, which the saga tolerates).
 - **Deadlock-free reservations.** Stock rows are updated in SKU order inside a savepoint, so concurrent orders lock
   rows in the same order and a partial reservation rolls back without aborting the transaction.
 
@@ -197,32 +306,39 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 
 | Area | What is covered |
 | --- | --- |
-| Saga | every transition; ignored stale/duplicate events; a property test over 5,000 random sagas with duplicate and out-of-order replies (always terminates, compensates exactly what was done, never twice) |
+| Saga | every transition including timeouts; ignored stale/duplicate events; a property test over 5,000 random sagas with duplicate and out-of-order replies (always terminates, compensates exactly what was done, never twice); a second property test over 5,000 sagas with arbitrarily delayed commands and replies and randomly firing deadlines, modelling the participants' tombstones (a cancelled order never holds stock, money or a shipment) |
+| Deadlines | scanner times out each state with the right compensations, batches with `SKIP LOCKED`, skips terminal and unexpired orders |
+| Participants | refund before charge voids it and refuses the late charge without calling the gateway; refund finds and returns a capture the service never recorded; gateway void and carrier cancel semantics |
 | Outbox | only committed rows are relayed, in order; stop-and-resume on publish failure; NOTIFY wake-up; crash-after-publish republish de-duplicated by JetStream; only one of two relays active; retention cleanup |
 | Inbox | duplicates skipped; failed handlers leave no record; 8 concurrent duplicates processed once |
-| Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages |
-| End to end | happy path, out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard |
-| Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine |
+| Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order |
+| End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds |
+| Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order |
+| Metrics | hooks, route-pattern labels, `/metrics` output, scrape-time database gauges (and a broken database reported, not panicked on), alert rules only use exported metrics |
+| Load generator | percentiles, a full run against a fake API, rate limiting, timeouts |
 | Dashboard, dlqctl, migrations, config | proxying, DLQ actions and status codes, degraded upstream, CLI commands, concurrent migrations |
 
-CI runs lint, the full suite with the race detector against Postgres 16, and a `docker compose` smoke test of every
-saga path.
+CI runs lint, the full suite with the race detector against Postgres 16, `promtool` config checks and alert-rule
+unit tests, and a `docker compose` smoke test of every saga path and every service's `/metrics`.
 
 ## Project layout
 
 ```
-cmd/                     order-service, inventory-service, payment-service, shipping-service, dashboard, dlqctl
+cmd/                     order-service, inventory-service, payment-service, shipping-service, dashboard, dlqctl, loadgen
 internal/saga            pure saga state machine
-internal/orders          order API, store, orchestrator
+internal/orders          order API, store, orchestrator, deadlines + timeout scanner
 internal/inventory       stock reservation participant
 internal/payment         payment participant + fake idempotent gateway
 internal/shipping        shipping participant + fake carrier
 internal/outbox          transactional outbox + relay
 internal/inbox           idempotent message processing
-internal/consumer        JetStream consumer runner: backoff, retries, DLQ
+internal/consumer        JetStream consumer runner: order-keyed workers, backoff, retries, DLQ
+internal/metrics         Prometheus registry, hooks, scrape-time database collector
+internal/loadgen         load generator
 internal/dlq             DLQ recorder, replay/discard
 internal/dashboard       dashboard API + embedded UI
 internal/messaging       envelope, subjects, contracts, JetStream setup
 internal/db              pool, embedded migrations
 internal/e2e             whole-pipeline tests
+deploy/prometheus        scrape config, alert rules, promtool rule tests
 ```
