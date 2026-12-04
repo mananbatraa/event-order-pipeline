@@ -70,3 +70,25 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v
+
+  observability:
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      TRACE_UI_URL: http://localhost:16686
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the stack with the monitoring profile
+        run: |
+          docker compose build
+          docker compose --profile monitoring up -d --wait --wait-timeout 180 postgres nats
+          docker compose --profile monitoring up -d
+      - name: Trace reaches Jaeger across all services; Prometheus and Grafana provisioned
+        run: ./scripts/observability-check.sh
+      - name: Logs on failure
+        if: failure()
+        run: docker compose --profile monitoring logs --no-color | tail -300
+      - name: Tear down
+        if: always()
+        run: docker compose --profile monitoring down -v

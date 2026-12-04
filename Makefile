@@ -1,7 +1,7 @@
 TEST_DATABASE_URL ?= postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
 export TEST_DATABASE_URL
 
-.PHONY: build test test-short lint up up-observability down smoke
+.PHONY: build test test-short lint up up-observability down smoke observability-check
 
 build:
 	go build -o bin/ ./cmd/...
@@ -28,3 +28,6 @@ down:
 
 smoke:
 	./scripts/smoke.sh
+
+observability-check:
+	./scripts/observability-check.sh
