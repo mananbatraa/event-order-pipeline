@@ -13,6 +13,10 @@ x-env: &env
   NATS_URL: nats://nats:4222
   LOG_LEVEL: info
   CONSUMER_WORKERS: "${CONSUMER_WORKERS:-8}"
+  # Set to http://jaeger:4318 (make up-observability does) to export traces.
+  # Empty keeps tracing off but still propagates trace context.
+  OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+  OTEL_TRACES_SAMPLER_ARG: "${OTEL_TRACES_SAMPLER_ARG:-1}"
 
 services:
   postgres:
@@ -84,6 +88,7 @@ services:
       <<: *env
       HTTP_ADDR: ":8090"
       ORDER_SERVICE_URL: http://order-service:8080
+      TRACE_UI_URL: "${TRACE_UI_URL:-}"
       PAYMENT_SERVICE_URL: http://payment-service:8082
     ports: ["8090:8090"]
 
@@ -96,6 +101,26 @@ services:
       - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports: ["9090:9090"]
     depends_on: [order-service, inventory-service, payment-service, shipping-service, dashboard]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.11.0
+    profiles: [monitoring]
+    # OTLP/HTTP on 4318 (the services export here), UI on 16686.
+    ports: ["16686:16686", "4318:4318"]
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: [monitoring]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pipeline.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus, jaeger]
 
 volumes:
   pgdata:
