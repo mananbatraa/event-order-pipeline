@@ -74,10 +74,27 @@ propagation, 2 e2e trace tests, Grafana dashboard, tracing config). e2e trace te
 golangci-lint v2.15: 0 issues. Docker compose smoke test passes with tracing on; Jaeger shows all four services
 in one trace per order.
 
+## Run 4 — Dec 4, 10:40 AM (Phoenix)
+
+Done:
+- DLQ replays now join the order's trace. Before, replay published without trace headers, so the replayed
+  processing started a new orphaned trace (README claimed otherwise; a new e2e test failed against the old code).
+  `dlq.Store.Replay` opens a `dlq replay` producer span parented to the dead letter's stored context, links the
+  operator's request span, and publishes its own context. `tracing.CanonicalHeaders` fixes NATS' `Traceparent` key.
+- Stuck orders: `orders.Store.Stuck` + `GET /v1/orders/stuck?min_age=&limit=` (overdue / timed_out / no_progress,
+  most urgent first, ages on the DB clock). Dead letters expose `order_id`. Dashboard `/api/stuck` joins pending
+  dead letters per order; new "Stuck orders" panel with one-click Replay. Smoke test checks the stuck listing.
+- Tracing overhead benchmark (5 alternating runs, off / 100% / 10%): overhead below run-to-run noise. README table.
+  Found that compose's default 10% gateway/carrier failure rates explain a ~500 ms p95 in plain runs (retry
+  backoff, not a bug); documented.
+- New screenshots: docs/dashboard.png (stuck panel during a gateway outage), docs/jaeger-replay.png.
+
+Test status: `go test -race ./...` passes: 95 top-level tests (117 incl. subtests). New: TestDLQReplayJoinsOrderTrace,
+TestCanonicalHeaders, TestStuckOrders, TestStuckAPI, TestStuckJoinsDeadLetters; new tests run 5x without flakes.
+golangci-lint v2.15: 0 issues. Docker compose smoke test passes.
+
 ## Next steps
 
-1. Re-run the benchmark with tracing on (sample ratio 1 and 0.1) and add the overhead to the README table.
-2. Dashboard UI: a "stuck orders" panel (overdue / compensating longest).
-3. DLQ replay: a "dlq replay" span linked to the original trace; CI job that boots the monitoring profile and
-   asserts a trace reaches Jaeger.
-4. Final run (Dec 4, 10:40 PM): polish, README review, ALL TESTS PASSING line.
+1. CI job that boots the monitoring profile and asserts an order's trace reaches Jaeger (query its HTTP API).
+2. `dlqctl stuck` command mirroring the dashboard panel; Prometheus alert on stuck-for-too-long if not covered.
+3. Final run (Dec 4, 10:40 PM): polish, README review, ALL TESTS PASSING line.
