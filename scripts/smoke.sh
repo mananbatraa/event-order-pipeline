@@ -41,12 +41,16 @@ expect "$(place tok_visa US SKU-RARE 5)" CANCELLED
 
 id=$(place tok_gateway_down US SKU-MOUSE 1)
 for _ in $(seq 1 90); do
-  n=$(curl -fsS "$DASH/api/dlq?status=pending" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["dead_letters"]))')
+  # Count this order's own dead letters, so a rerun against a used stack
+  # does not pass on an older order's.
+  n=$(curl -fsS "$DASH/api/dlq?status=pending" | python3 -c '
+import json, sys
+print(sum(d.get("order_id") == sys.argv[1] for d in json.load(sys.stdin)["dead_letters"]))' "$id")
   [ "$n" -ge 1 ] && break
   sleep 1
 done
 [ "$n" -ge 1 ] || { echo "FAIL: gateway-down order never reached the DLQ"; exit 1; }
-echo "ok   $id dead-lettered ($n pending)"
+echo "ok   $id dead-lettered ($n dead letter(s) for it)"
 
 # The dead-lettered order shows up as stuck, blocked by its dead letter.
 blocked=$(curl -fsS "$DASH/api/stuck?min_age=1ms" | python3 -c '
@@ -56,6 +60,11 @@ for o in json.load(sys.stdin)["orders"]:
         print(len(o["dead_letters"]))' "$id")
 [ "${blocked:-0}" -ge 1 ] || { echo "FAIL: $id not listed as stuck with its dead letter (${blocked:-absent})"; exit 1; }
 echo "ok   $id listed as stuck, blocked by $blocked dead letter(s)"
+if [ "${SMOKE_DLQCTL:-1}" = 1 ]; then
+  out=$(docker compose exec -T dashboard dlqctl stuck -min-age 1ms)
+  grep -q "$id.*(payment)" <<<"$out" || { echo "FAIL: dlqctl stuck does not show $id with its dead letter:"; echo "$out"; exit 1; }
+  echo "ok   dlqctl stuck shows $id blocked by its payment dead letter"
+fi
 
 # Every service exposes Prometheus metrics, and they agree with what happened.
 for port in 8080 8081 8082 8083 8090; do
