@@ -13,7 +13,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/mananbatraa/event-order-pipeline/internal/db"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 // Publisher sends one message to the broker. msgID must be used for broker
@@ -204,7 +208,7 @@ func (r *Relay) RelayBatch(ctx context.Context) (int, error) {
 	var pubErr error
 	var failed row
 	for _, rw := range batch {
-		if err := r.Publisher.Publish(ctx, rw.subject, rw.messageID.String(), rw.body, rw.headers); err != nil {
+		if err := r.publish(ctx, rw); err != nil {
 			pubErr, failed = err, rw
 			break
 		}
@@ -230,6 +234,19 @@ func (r *Relay) RelayBatch(ctx context.Context) (int, error) {
 		return len(published), fmt.Errorf("publish outbox message %s: %w", failed.messageID, pubErr)
 	}
 	return len(published), nil
+}
+
+// publish sends one row inside a producer span that continues the trace
+// stored in the row's headers; the published message carries the span's own
+// context so consumers become its children.
+func (r *Relay) publish(ctx context.Context, rw row) error {
+	pctx, span := tracing.Tracer().Start(tracing.Extract(ctx, rw.headers), "publish "+rw.subject,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(tracing.MessageAttrs(rw.subject, rw.messageID.String())...),
+		trace.WithAttributes(attribute.String("outbox.schema", r.Schema), attribute.Int64("outbox.id", rw.id)))
+	err := r.Publisher.Publish(pctx, rw.subject, rw.messageID.String(), rw.body, tracing.Merge(pctx, rw.headers))
+	tracing.End(span, err)
+	return err
 }
 
 // Cleanup deletes rows published longer ago than Retention.

@@ -18,7 +18,12 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 // Handler processes one decoded message. Returning nil acks it. Returning a
@@ -208,16 +213,37 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg
 	}
 	log = log.With("subject", msg.Subject(), "attempt", attempt, "stream_seq", streamSeq)
 
+	// The process span continues the producer's trace and is the parent of
+	// everything the handler does, including the messages it enqueues.
+	ctx, span := tracing.Tracer().Start(tracing.ExtractNATS(ctx, msg.Headers()), "process "+msg.Subject(),
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			semconv.MessagingDestinationName(msg.Subject()),
+			semconv.MessagingConsumerGroupName(r.Name),
+			attribute.Int("messaging.delivery.attempt", attempt),
+			attribute.Int64("messaging.nats.stream_sequence", int64(streamSeq)), //nolint:gosec // stream sequences fit in int64
+		))
+	var spanErr error
+	defer func() { tracing.End(span, spanErr) }()
+	if sc := span.SpanContext(); sc.IsValid() {
+		log = log.With("trace_id", sc.TraceID().String())
+	}
+
 	env, err := messaging.Decode(msg.Data())
 	if err != nil {
+		spanErr = err
 		r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
+		span.SetAttributes(attribute.String("consumer.outcome", string(DeadLettered)))
 		return
 	}
 	log = log.With("message_id", env.ID, "order_id", env.OrderID)
+	span.SetAttributes(semconv.MessagingMessageID(env.ID.String()), tracing.OrderID(env.OrderID.String()))
 
 	hctx, cancel := context.WithTimeout(ctx, r.HandlerTimeout)
 	err = r.safeHandle(hctx, env)
 	cancel()
+	spanErr = err
 
 	switch {
 	case err == nil:
@@ -225,11 +251,13 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg
 			log.Warn("ack failed; message will be redelivered", "err", ackErr)
 		}
 		r.outcome(msg.Subject(), Acked, start)
+		span.SetAttributes(attribute.String("consumer.outcome", string(Acked)))
 	case ctx.Err() != nil:
 		// Shutting down: let the message be redelivered promptly elsewhere.
 		_ = msg.Nak()
 	case IsPermanent(err) || attempt >= r.MaxAttempts:
 		r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
+		span.SetAttributes(attribute.String("consumer.outcome", string(DeadLettered)))
 	default:
 		delay := r.Backoff.Delay(attempt)
 		log.Warn("handler failed; retrying", "err", err, "retry_in", delay.String())
@@ -237,6 +265,7 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg
 			log.Warn("nak failed", "err", nakErr)
 		}
 		r.outcome(msg.Subject(), Retried, start)
+		span.SetAttributes(attribute.String("consumer.outcome", string(Retried)))
 	}
 }
 

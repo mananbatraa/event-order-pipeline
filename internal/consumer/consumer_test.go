@@ -10,10 +10,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/mananbatraa/event-order-pipeline/internal/consumer"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/testutil"
+	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
 
 type harness struct {
@@ -290,4 +292,41 @@ func TestWorkersParallelAcrossOrdersSerialWithinOrder(t *testing.T) {
 	if peak.Load() > workers {
 		t.Fatalf("peak concurrency %d exceeds %d workers", peak.Load(), workers)
 	}
+}
+
+// The process span is a child of the span whose context the message
+// carries, and the handler runs inside it.
+func TestProcessSpanContinuesProducerTrace(t *testing.T) {
+	testutil.Spans()
+	inHandler := make(chan trace.SpanContext, 1)
+	h := newHarness(t, 3, func(ctx context.Context, _ messaging.Envelope) error {
+		inHandler <- trace.SpanContextFromContext(ctx)
+		return nil
+	})
+	ctx, producer := tracing.Tracer().Start(context.Background(), "producer")
+	env, _ := messaging.New("cmd.test.do", uuid.New(), map[string]string{})
+	body, _ := env.Marshal()
+	if err := h.pub.Publish(ctx, "cmd.test.do", env.ID.String(), body, tracing.Inject(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	producer.End()
+
+	var got trace.SpanContext
+	select {
+	case got = <-inHandler:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler not called")
+	}
+	if got.TraceID() != producer.SpanContext().TraceID() {
+		t.Fatalf("handler trace %s, want %s", got.TraceID(), producer.SpanContext().TraceID())
+	}
+	testutil.Eventually(t, 5*time.Second, "process span recorded", func() bool {
+		for _, s := range testutil.SpansInTrace(got.TraceID().String()) {
+			if s.Name() == "process cmd.test.do" && s.SpanContext().SpanID() == got.SpanID() {
+				return s.Parent().SpanID() == producer.SpanContext().SpanID() && s.SpanKind() == trace.SpanKindConsumer &&
+					testutil.SpanAttr(s, "consumer.outcome") == "acked" && testutil.SpanAttr(s, "order.id") == env.OrderID.String()
+			}
+		}
+		return false
+	})
 }
