@@ -1,5 +1,7 @@
 # event-order-pipeline
 
+[![CI](https://github.com/mananbatraa/event-order-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/mananbatraa/event-order-pipeline/actions/workflows/ci.yml)
+
 An event-driven order pipeline in Go that shows the patterns real payment and commerce backends rely on to stay
 correct when the network, the broker and third parties misbehave:
 
@@ -426,7 +428,9 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | Saga | every transition including timeouts; ignored stale/duplicate events; a property test over 5,000 random sagas with duplicate and out-of-order replies (always terminates, compensates exactly what was done, never twice); a second property test over 5,000 sagas with arbitrarily delayed commands and replies and randomly firing deadlines, modelling the participants' tombstones (a cancelled order never holds stock, money or a shipment) |
 | Stuck orders | overdue / timed-out / idle classification and order, terminal and fresh orders excluded, limits, API parameter validation, dashboard join with pending dead letters |
 | Deadlines | scanner times out each state with the right compensations, batches with `SKIP LOCKED`, skips terminal and unexpired orders |
-| Participants | refund before charge voids it and refuses the late charge without calling the gateway; refund finds and returns a capture the service never recorded; gateway void and carrier cancel semantics |
+| Payment, shipping | refund before charge voids it and refuses the late charge without calling the gateway; refund finds and returns a capture the service never recorded; gateway void and carrier cancel semantics |
+| Inventory | reserve takes stock and replies; a re-sent command (new message id) answers the recorded outcome without taking stock twice; a rejected line rolls back the lines locked before it; release returns stock exactly once; release before reserve leaves a tombstone that refuses the late reserve; invalid quantities and unknown commands are permanent errors; 20 orders racing for the same SKUs in opposite line order never oversell and never deadlock |
+| DLQ store | the recorder is idempotent per DLQ stream sequence and takes ids from the envelope; replay publishes on the original subject with a fresh broker dedup id and resolves the row; a failed publish leaves it pending; replay and discard refuse resolved or missing dead letters; 8 concurrent replays publish once; list filters, limits and counts |
 | Outbox | only committed rows are relayed, in order; stop-and-resume on publish failure; NOTIFY wake-up; crash-after-publish republish de-duplicated by JetStream; only one of two relays active; retention cleanup |
 | Inbox | duplicates skipped; failed handlers leave no record; 8 concurrent duplicates processed once |
 | Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order |

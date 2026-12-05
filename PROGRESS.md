@@ -112,7 +112,25 @@ Test status: `go test -race ./...` passes: 96 top-level tests (118 incl. subtest
 gauge assertions in TestDBCollector. golangci-lint v2.15: 0 issues. Locally (monitoring profile): smoke test and
 observability check both pass.
 
-## Next steps
+## Run 6 — Dec 4, 10:40 PM (Phoenix), final polish
 
-1. Final run (Dec 4, 10:40 PM): polish pass, README review, refresh screenshots if the dashboard changed visibly,
-   ALL TESTS PASSING line.
+Done:
+- Unit tests for the two packages that were only covered end to end:
+  - `internal/inventory` (8 tests): reserve/reply causation, idempotency per order and per message, savepoint
+    rollback of earlier lines on insufficient stock / unknown SKU (and a re-sent command keeps the recorded
+    rejection), release exactly once, release-before-reserve tombstone, permanent errors, and 20 orders racing
+    for two SKUs in opposite line order (never oversells; fails with `deadlock detected` if the SKU sort is removed).
+  - `internal/dlq` (6 tests): recorder idempotent per stream sequence, replay publish + resolve with a fresh dedup
+    id, publish failure leaves the row pending, undecodable bodies, discard/list/filter/limit/counts, and 8
+    concurrent replays publish once (fails if `FOR UPDATE` is removed).
+- README: CI badge, test table rows for inventory and the DLQ store.
+
+Test status: `go test -race ./...` passes: 110 top-level tests (138 incl. subtests), 0 skipped (EOP_REQUIRE_DB=1).
+golangci-lint v2.15: 0 issues. Only test and docs files changed, so the compose smoke and observability checks
+were left to CI.
+
+## Status
+
+Slot finished (Dec 3-4). No further runs on this repo; the schedule moves on to hybrid-rag-search.
+
+ALL TESTS PASSING
