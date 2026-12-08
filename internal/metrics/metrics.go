@@ -31,6 +31,7 @@ type Metrics struct {
 	OrdersPlaced     prometheus.Counter
 	SagaTransitions  *prometheus.CounterVec   // from, to, event
 	SagaTimeouts     *prometheus.CounterVec   // status
+	CancelRequests   *prometheus.CounterVec   // result
 	OrderDuration    *prometheus.HistogramVec // outcome
 	HTTPRequests     *prometheus.CounterVec   // route, code
 	HTTPDuration     *prometheus.HistogramVec // route
@@ -66,6 +67,10 @@ func New() *Metrics {
 			Namespace: Namespace, Name: "saga_timeouts_total",
 			Help: "Saga deadlines that passed, by the state the order was stuck in.",
 		}, []string{"status"}),
+		CancelRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: Namespace, Name: "order_cancel_requests_total",
+			Help: "Customer cancellation requests, by result (accepted, already_cancelling, refused).",
+		}, []string{"result"}),
 		OrderDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: Namespace, Name: "order_duration_seconds",
 			Help:    "Time from order placement to a terminal state.",
@@ -85,7 +90,7 @@ func New() *Metrics {
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.ConsumerMessages, m.ConsumerDuration, m.OutboxPublished, m.OrdersPlaced,
-		m.SagaTransitions, m.SagaTimeouts, m.OrderDuration, m.HTTPRequests, m.HTTPDuration,
+		m.SagaTransitions, m.SagaTimeouts, m.CancelRequests, m.OrderDuration, m.HTTPRequests, m.HTTPDuration,
 	)
 	return m
 }
@@ -121,6 +126,9 @@ func (m *Metrics) Finished(status saga.Status, age time.Duration) {
 
 // TimedOut records a passed deadline.
 func (m *Metrics) TimedOut(from saga.Status) { m.SagaTimeouts.WithLabelValues(string(from)).Inc() }
+
+// CancelRequested records a customer cancellation request by result.
+func (m *Metrics) CancelRequested(result string) { m.CancelRequests.WithLabelValues(result).Inc() }
 
 // Placed records a new order.
 func (m *Metrics) Placed() { m.OrdersPlaced.Inc() }

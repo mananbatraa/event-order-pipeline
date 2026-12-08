@@ -34,7 +34,7 @@ func run(ctx context.Context) error {
 	defer deps.Close()
 
 	m := deps.Metrics
-	hooks := orders.Hooks{Placed: m.Placed, Transition: m.Transition, Finished: m.Finished, TimedOut: m.TimedOut}
+	hooks := orders.Hooks{Placed: m.Placed, Transition: m.Transition, Finished: m.Finished, TimedOut: m.TimedOut, CancelRequested: m.CancelRequested}
 	store := &orders.Store{Pool: deps.Pool, Deadlines: deadlines, Hooks: hooks}
 	orch := &orders.Orchestrator{Pool: deps.Pool, Store: store, Deadlines: deadlines, Logger: log, Hooks: hooks}
 	scanner := &orders.TimeoutScanner{Pool: deps.Pool, Deadlines: deadlines, Interval: scanInterval, Logger: log, Hooks: hooks}

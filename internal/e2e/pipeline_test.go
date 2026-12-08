@@ -290,7 +290,13 @@ func (p *pipeline) placeRandom(n int, seed uint64) []*orders.Order {
 	var wg sync.WaitGroup
 	for i := range reqs {
 		wg.Add(1)
-		go func() { defer wg.Done(); placed[i] = p.place(reqs[i]) }()
+		go func() {
+			defer wg.Done()
+			placed[i] = p.place(reqs[i])
+			if p.afterPlace != nil {
+				p.afterPlace(i, placed[i])
+			}
+		}()
 	}
 	wg.Wait()
 

@@ -248,6 +248,14 @@ type Hooks struct {
 	Transition func(from, to saga.Status, event string)
 	Finished   func(status saga.Status, age time.Duration)
 	TimedOut   func(from saga.Status)
+	// CancelRequested observes each customer cancellation request by result.
+	CancelRequested func(result string)
+}
+
+func (h Hooks) cancelRequested(r CancelResult) {
+	if h.CancelRequested != nil {
+		h.CancelRequested(string(r))
+	}
 }
 
 func (h Hooks) placed() {

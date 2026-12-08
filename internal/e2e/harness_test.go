@@ -97,6 +97,9 @@ type pipeline struct {
 	store   *orders.Store
 	faults  *faults
 	metrics *metrics.Metrics
+	// afterPlace, if set, runs in placeRandom's goroutine right after
+	// order i is placed (while its saga is under way).
+	afterPlace func(i int, o *orders.Order)
 }
 
 // duplicatingPublisher simulates at-least-once redelivery: every message is
@@ -135,7 +138,7 @@ func start(t *testing.T, o options) *pipeline {
 		metrics: metrics.New(),
 	}
 	m := p.metrics
-	hooks := orders.Hooks{Placed: m.Placed, Transition: m.Transition, Finished: m.Finished, TimedOut: m.TimedOut}
+	hooks := orders.Hooks{Placed: m.Placed, Transition: m.Transition, Finished: m.Finished, TimedOut: m.TimedOut, CancelRequested: m.CancelRequested}
 	p.store.Hooks = hooks
 	var pub outbox.Publisher = messaging.Publisher{JS: ns.JS}
 	if o.duplicateEvery {

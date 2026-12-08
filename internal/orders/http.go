@@ -2,10 +2,15 @@ package orders
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -25,6 +30,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/orders", a.list)
 	mux.HandleFunc("GET /v1/orders/stuck", a.stuck)
 	mux.HandleFunc("GET /v1/orders/{id}", a.get)
+	mux.HandleFunc("POST /v1/orders/{id}/cancel", a.cancel)
 	mux.HandleFunc("GET /v1/stats", a.stats)
 }
 
@@ -73,6 +79,54 @@ func (a *API) get(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		a.Logger.Error("get order", "err", err)
 		app.WriteError(w, http.StatusInternalServerError, "internal error")
+	default:
+		app.WriteJSON(w, http.StatusOK, o)
+	}
+}
+
+// CancelRequest is the optional body of POST /v1/orders/{id}/cancel.
+type CancelRequest struct {
+	Reason string `json:"reason"`
+}
+
+// cancel stops an order's saga and compensates what it did. 202 Accepted:
+// the cancellation was accepted and compensations are on their way (the
+// order is COMPENSATING and ends CANCELLED); 200: the order was already
+// being cancelled or is cancelled; 409: the order completed and can no
+// longer be cancelled.
+func (a *API) cancel(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		app.WriteError(w, http.StatusBadRequest, "invalid order id")
+		return
+	}
+	var req CancelRequest
+	if r.ContentLength != 0 {
+		if err := app.DecodeJSON(r, 4<<10, &req); err != nil && !errors.Is(err, io.EOF) {
+			app.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	req.Reason = strings.TrimSpace(req.Reason)
+	if utf8.RuneCountInString(req.Reason) > MaxCancelReasonLen {
+		app.WriteError(w, http.StatusUnprocessableEntity, fmt.Sprintf("reason must be at most %d characters", MaxCancelReasonLen))
+		return
+	}
+	if strings.ContainsFunc(req.Reason, unicode.IsControl) {
+		app.WriteError(w, http.StatusUnprocessableEntity, "reason must not contain control characters")
+		return
+	}
+	o, result, err := a.Store.Cancel(r.Context(), id, req.Reason)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		app.WriteError(w, http.StatusNotFound, "order not found")
+	case errors.Is(err, ErrNotCancellable):
+		app.WriteError(w, http.StatusConflict, "order already completed and can no longer be cancelled")
+	case err != nil:
+		a.Logger.Error("cancel order", "err", err)
+		app.WriteError(w, http.StatusInternalServerError, "internal error")
+	case result == CancelAccepted:
+		app.WriteJSON(w, http.StatusAccepted, o)
 	default:
 		app.WriteJSON(w, http.StatusOK, o)
 	}
