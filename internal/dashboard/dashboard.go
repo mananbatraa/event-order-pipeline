@@ -80,6 +80,17 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.proxy(w, r, http.MethodPost, s.OrdersURL+"/v1/orders", body, hdr)
 	})
+	mux.HandleFunc("POST /api/orders/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
+		if err != nil {
+			app.WriteError(w, http.StatusBadRequest, "body too large")
+			return
+		}
+		if len(body) == 0 {
+			body = nil
+		}
+		s.proxy(w, r, http.MethodPost, s.OrdersURL+"/v1/orders/"+url.PathEscape(r.PathValue("id"))+"/cancel", body, nil)
+	})
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, _ *http.Request) {
 		app.WriteJSON(w, http.StatusOK, map[string]string{"trace_ui_url": strings.TrimSuffix(s.TraceUIURL, "/")})
 	})

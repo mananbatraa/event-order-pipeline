@@ -134,3 +134,23 @@ were left to CI.
 Slot finished (Dec 3-4). No further runs on this repo; the schedule moves on to hybrid-rag-search.
 
 ALL TESTS PASSING
+
+## Improvement — Dec 8, 3:20 AM (Phoenix): customer cancellation
+
+Done:
+- `saga.CancelRequested` (`order.cancel_requested`): a cancel in PENDING / RESERVED / PAID compensates the step in
+  flight too (shares `inFlightUndo` with the timeout rule); COMPENSATING, CANCELLED and COMPLETED ignore it.
+- `Store.Cancel` locks the order row (same lock as orchestrator and timeout scanner), applies the decision through
+  `applyDecision`, records every request in history, traces an `order cancel` span in the order's trace with a
+  link to the caller, and reports `accepted` / `already_cancelling` / `refused` (`ErrNotCancellable`).
+- `POST /v1/orders/{id}/cancel` (202 / 200 / 409 / 404 / 400 / 422), `eop_order_cancel_requests_total{result}`,
+  dashboard proxy route + "Cancel order" button, smoke test cancels the dead-lettered order through the dashboard
+  and checks a completed order gets 409.
+- Tests: saga table cases + `TestSagaCancelProperties` (5,000 interleavings); `TestCancel`, `TestCancelConcurrent`;
+  e2e `TestCustomerCancelInPaid` / `InReserved` (step still retrying when the cancel lands), `TestCancelAPI`,
+  `TestChaosWithCustomerCancels` (cancels land in every state). Dropping the shipment cancel from the PAID rule
+  fails three of them.
+
+Test status: `go test -race ./...` passes: 117 top-level tests (166 incl. subtests). golangci-lint v2.15: 0 issues.
+
+Next ideas: Grafana panel for cancel requests; partial cancellation (one line of a multi-line order).

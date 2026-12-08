@@ -131,6 +131,15 @@ func TestOrderProxy(t *testing.T) {
 	if code, out := call(t, http.MethodGet, srv.URL+"/api/orders/missing", "", nil); code != http.StatusNotFound || out["error"] != "order not found" {
 		t.Fatalf("upstream status not relayed: %d %v", code, out)
 	}
+	id := uuid.NewString()
+	code, _ = call(t, http.MethodPost, srv.URL+"/api/orders/"+id+"/cancel", `{"reason":"r"}`, nil)
+	r, body = up.last()
+	if code != http.StatusOK || r.Method != http.MethodPost || r.URL.Path != "/v1/orders/"+id+"/cancel" || body != `{"reason":"r"}` {
+		t.Fatalf("cancel: %d %s %s body=%q", code, r.Method, r.URL.Path, body)
+	}
+	if code, out := call(t, http.MethodPost, srv.URL+"/api/orders/missing/cancel", "", nil); code != http.StatusNotFound || out["error"] != "order not found" {
+		t.Fatalf("cancel status not relayed: %d %v", code, out)
+	}
 	if code, out := call(t, http.MethodPut, srv.URL+"/api/chaos/payment", `{"failure_rate":0.5}`, nil); code != 200 || out["failure_rate"] != 0.5 {
 		t.Fatalf("chaos: %d %v", code, out)
 	}

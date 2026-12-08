@@ -63,7 +63,10 @@ async function refreshDetail() {
   const o = await api(`/api/orders/${selected}`);
   const panel = $("#detail");
   panel.replaceChildren(
-    el("div", { class: "panel-head" }, el("h2", {}, "Order timeline"), pill(o.status)),
+    el("div", { class: "panel-head" }, el("h2", {}, "Order timeline"), pill(o.status),
+      ...(["PENDING", "RESERVED", "PAID"].includes(o.status)
+        ? [el("button", { class: "danger", title: "Stop the saga and compensate every step it took", onclick: () => cancelOrder(o.id) }, "Cancel order")]
+        : [])),
     el("dl", { class: "kv" },
       el("dt", {}, "Order"), el("dd", {}, el("code", {}, o.id)),
       el("dt", {}, "Customer"), el("dd", {}, o.customer_id),
@@ -92,6 +95,14 @@ const WHY = {
   timed_out: (o) => `timed out ${o.timeouts}×, compensating`,
   no_progress: () => "no progress",
 };
+
+async function cancelOrder(id) {
+  try {
+    const o = await api(`/api/orders/${id}/cancel`, { method: "POST", body: JSON.stringify({ reason: "cancelled from the dashboard" }) });
+    toast(`Order ${id.slice(0, 8)} is ${o.status === "COMPENSATING" ? "being cancelled" : o.status.toLowerCase()}.`);
+  } catch (e) { toast(`Could not cancel ${id.slice(0, 8)}: ${e.message}`); }
+  refreshAll();
+}
 
 async function resolveDeadLetter(id, what) {
   try { await api(`/api/dlq/${id}/${what}`, { method: "POST" }); toast(`Dead letter #${id} ${what === "replay" ? "replayed" : "discarded"}.`); }

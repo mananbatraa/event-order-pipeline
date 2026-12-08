@@ -12,6 +12,8 @@ correct when the network, the broker and third parties misbehave:
 - **Saga deadlines**: a timeout scanner compensates orders stuck on a slow or dead participant, and compensations
   leave **tombstones** so a late command (still retrying, or replayed from the DLQ) cannot take money or stock
   for an order that was already cancelled
+- **Customer cancellation** at any point before completion (`POST /v1/orders/{id}/cancel`): the saga stops mid-flight
+  and compensates exactly what may have happened, racing safely against the step still in flight
 - **Order-keyed consumer workers**: parallel across orders, strictly ordered within one order (4.3x throughput)
 - **OpenTelemetry tracing: one trace per order** across all four services, carried through the outbox rows,
   NATS headers and the saga timeout scanner, exported over OTLP to **Jaeger**
@@ -82,6 +84,9 @@ stateDiagram-v2
     PENDING --> COMPENSATING: deadline / release
     RESERVED --> COMPENSATING: deadline / refund + release
     PAID --> COMPENSATING: deadline / cancel shipment + refund + release
+    PENDING --> COMPENSATING: customer cancel / release
+    RESERVED --> COMPENSATING: customer cancel / refund + release
+    PAID --> COMPENSATING: customer cancel / cancel shipment + refund + release
     COMPENSATING --> COMPENSATING: deadline / re-send outstanding
     COMPENSATING --> CANCELLED: all compensations confirmed
     COMPLETED --> [*]
@@ -116,6 +121,30 @@ The saga ignores those late replies because the order is already compensating or
 never be abandoned, so a stuck `COMPENSATING` order re-sends its outstanding (idempotent) compensations at each
 deadline until they are confirmed. `TestSagaTimeoutProperties` checks this against 5,000 randomized
 interleavings, and `TestChaosWithDeadlines` against the real pipeline.
+
+### Customer cancellation
+
+`POST /v1/orders/{id}/cancel` (optional body `{"reason": "..."}`) lets a customer back out until the order ships.
+It is the same problem as a deadline, started by a person instead of a clock: the step in flight may still
+complete after the saga gives up. So the API applies an `order.cancel_requested` event through the same pure state
+machine, and a cancel in `PENDING`, `RESERVED` or `PAID` compensates the step being waited for too, exactly like a
+timeout. The tombstones above make the late command lose, whichever of it and its compensation a participant
+handles first.
+
+| Order is | Response | What happens |
+| --- | --- | --- |
+| `PENDING`, `RESERVED`, `PAID` | `202 Accepted`, order now `COMPENSATING` | compensations enqueued in the same transaction as the state change; ends `CANCELLED` with reason `cancelled by customer[: reason]` |
+| `COMPENSATING`, `CANCELLED` | `200`, unchanged | already on its way out; the original failure reason is kept and nothing is re-sent |
+| `COMPLETED` | `409` | it shipped; a return is a different workflow |
+
+The request locks the order row like the orchestrator and the timeout scanner do, so a cancel never interleaves
+with a participant reply, and concurrent cancels of one order accept exactly one (`TestCancelConcurrent`). Every
+request, accepted or not, goes into the order's history; the decision is an `order cancel` span inside the order's
+own trace with a link to the customer's request; `eop_order_cancel_requests_total{result}` counts the outcomes. The
+dashboard's order timeline has a **Cancel order** button. `TestSagaCancelProperties` checks 5,000 randomized
+interleavings of cancels, timeouts, delayed commands and late replies, and `TestChaosWithCustomerCancels` cancels
+half of 60 chaos orders at random moments in the real pipeline: every accepted cancel ends `CANCELLED` holding no
+stock, money or shipment, and only completed orders refuse one.
 
 ### Message flow and delivery guarantees
 
@@ -192,6 +221,7 @@ $ docker compose exec dashboard dlqctl replay 1
 | --- | --- | --- |
 | `POST` | `/v1/orders` | `Idempotency-Key` header optional; a retry returns `200` with the original order and `Idempotent-Replayed: true`; the same key with a different body is `409` |
 | `GET` | `/v1/orders/{id}` | order, items and saga history |
+| `POST` | `/v1/orders/{id}/cancel` | optional `{"reason": "..."}` (at most 200 characters); `202` accepted and compensating, `200` already cancelling or cancelled, `409` completed ([details](#customer-cancellation)) |
 | `GET` | `/v1/orders?status=&limit=` | newest first |
 | `GET` | `/v1/orders/stuck?min_age=30s&limit=20` | overdue, timed-out and idle non-terminal orders, most urgent first |
 | `GET` | `/v1/stats` | order counts by status |
@@ -245,6 +275,7 @@ in Postgres is read at scrape time, so it survives restarts and is correct with 
 | `eop_outbox_pending{schema}`, `eop_outbox_oldest_pending_seconds{schema}` | gauge (scrape-time) | relay backlog and lag |
 | `eop_orders_placed_total`, `eop_orders{status}` | counter, gauge | orders accepted; orders per saga state |
 | `eop_saga_transitions_total{from,to,event}` | counter | every committed transition |
+| `eop_order_cancel_requests_total{result}` | counter | customer cancels: `accepted`, `already_cancelling`, `refused` |
 | `eop_saga_timeouts_total{status}`, `eop_orders_overdue` | counter, gauge | deadlines that passed; expired orders not yet handled |
 | `eop_orders_oldest_inflight_seconds` | gauge (scrape-time) | age of the oldest order not yet COMPLETED or CANCELLED |
 | `eop_order_duration_seconds{outcome}` | histogram | placement to COMPLETED / CANCELLED |
@@ -425,7 +456,8 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 
 | Area | What is covered |
 | --- | --- |
-| Saga | every transition including timeouts; ignored stale/duplicate events; a property test over 5,000 random sagas with duplicate and out-of-order replies (always terminates, compensates exactly what was done, never twice); a second property test over 5,000 sagas with arbitrarily delayed commands and replies and randomly firing deadlines, modelling the participants' tombstones (a cancelled order never holds stock, money or a shipment) |
+| Saga | every transition including timeouts; ignored stale/duplicate events; a property test over 5,000 random sagas with duplicate and out-of-order replies (always terminates, compensates exactly what was done, never twice); a second property test over 5,000 sagas with arbitrarily delayed commands and replies and randomly firing deadlines, modelling the participants' tombstones (a cancelled order never holds stock, money or a shipment); a third over 5,000 sagas where customers cancel at random moments (an accepted cancel always ends CANCELLED; only terminal or compensating orders refuse one) |
+| Customer cancel | each state's compensations and reason, deadline, history and hooks; repeat and compensating requests change nothing; completed refused (`409`), unknown order; 12 concurrent cancels accept exactly one; end to end in `RESERVED` and `PAID` with the step still retrying (no money, stock or shipment kept), trace span and link, metrics, API validation, dashboard proxy |
 | Stuck orders | overdue / timed-out / idle classification and order, terminal and fresh orders excluded, limits, API parameter validation, dashboard join with pending dead letters |
 | Deadlines | scanner times out each state with the right compensations, batches with `SKIP LOCKED`, skips terminal and unexpired orders |
 | Payment, shipping | refund before charge voids it and refuses the late charge without calling the gateway; refund finds and returns a capture the service never recorded; gateway void and carrier cancel semantics |
@@ -435,14 +467,14 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | Inbox | duplicates skipped; failed handlers leave no record; 8 concurrent duplicates processed once |
 | Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order |
 | End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds |
-| Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order |
+| Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order. A third cancels half the orders at random moments (in every saga state) |
 | Metrics | hooks, route-pattern labels, `/metrics` output, scrape-time database gauges (and a broken database reported, not panicked on), alert rules and the Grafana dashboard only use exported metrics |
 | Tracing | propagation round trips (map and NATS headers), parent-based sampling, error status; the relay's publish span continues the enqueuing transaction's trace; the consumer's process span is a child of the producer; a whole saga (and a timed-out one) is one trace with no orphans; a DLQ replay continues the order's trace and links the operator's request; the dashboard forwards trace context |
 | Load generator | percentiles, a full run against a fake API, rate limiting, timeouts |
 | Dashboard, dlqctl, migrations, config | proxying, DLQ actions and status codes, degraded upstream, CLI commands (`stuck` lists the urgent order first with its blocking dead letter), concurrent migrations |
 
 CI runs lint, the full suite with the race detector against Postgres 16, `promtool` config checks and alert-rule
-unit tests, a `docker compose` smoke test of every saga path, the stuck listing (API and `dlqctl stuck`) and every
+unit tests, a `docker compose` smoke test of every saga path (including cancelling a stuck order through the dashboard), the stuck listing (API and `dlqctl stuck`) and every
 service's `/metrics`, and an observability job that boots the monitoring profile and runs
 [`scripts/observability-check.sh`](scripts/observability-check.sh): one order's trace must reach Jaeger with spans
 from all four services, every Prometheus target must be up with every alert rule loaded, and Grafana must have the

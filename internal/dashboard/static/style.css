@@ -26,6 +26,8 @@ main { max-width: 1280px; margin: 0 auto; padding: 16px; display: flex; flex-dir
 button { font: inherit; padding: 6px 12px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer; }
 button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 50%, var(--border)); margin-left: auto; }
+button.danger:hover { background: var(--bad); border-color: var(--bad); color: #fff; }
 select { font: inherit; padding: 4px 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
 .chaos { display: flex; align-items: center; gap: 8px; margin-left: auto; color: var(--muted); }
 .toast { min-height: 1.4em; margin: 8px 0 0; color: var(--muted); }

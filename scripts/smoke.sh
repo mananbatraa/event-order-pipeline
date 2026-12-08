@@ -34,7 +34,8 @@ wait_ready
 # Keep the smoke run deterministic regardless of the compose failure rates.
 curl -fsS -X PUT localhost:8082/admin/gateway -H 'Content-Type: application/json' -d '{"failure_rate":0}' >/dev/null
 
-expect "$(place tok_visa US SKU-MOUSE 1)" COMPLETED
+done_id=$(place tok_visa US SKU-MOUSE 1)
+expect "$done_id" COMPLETED
 expect "$(place tok_declined US SKU-MOUSE 1)" CANCELLED
 expect "$(place tok_visa AQ SKU-MOUSE 1)" CANCELLED
 expect "$(place tok_visa US SKU-RARE 5)" CANCELLED
@@ -66,6 +67,20 @@ if [ "${SMOKE_DLQCTL:-1}" = 1 ]; then
   echo "ok   dlqctl stuck shows $id blocked by its payment dead letter"
 fi
 
+# The customer gives up on the stuck order: cancelling it (through the
+# dashboard) stops the saga, voids the dead-lettered charge and releases the
+# stock. A completed order cannot be cancelled.
+cancel_code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$DASH/api/orders/$id/cancel" -H 'Content-Type: application/json' -d '{"reason":"smoke"}')
+# 200 means its step deadline (SAGA_STEP_TIMEOUT) passed first and it is
+# already being cancelled; on a slow runner that can win the race.
+[ "$cancel_code" = 202 ] || [ "$cancel_code" = 200 ] || { echo "FAIL: cancel $id returned $cancel_code, want 202"; exit 1; }
+expect "$id" CANCELLED
+reason=$(curl -fsS "$API/v1/orders/$id" | python3 -c 'import json,sys; print(json.load(sys.stdin)["failure_reason"])')
+[ "$cancel_code" = 200 ] || [ "$reason" = "cancelled by customer: smoke" ] || { echo "FAIL: $id reason $reason"; exit 1; }
+code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$API/v1/orders/$done_id/cancel")
+[ "$code" = 409 ] || { echo "FAIL: cancelling completed $done_id returned $code, want 409"; exit 1; }
+echo "ok   customer cancel: stuck $id -> CANCELLED, completed $done_id refused (409)"
+
 # Every service exposes Prometheus metrics, and they agree with what happened.
 for port in 8080 8081 8082 8083 8090; do
   body=$(curl -fsS "localhost:$port/metrics")
@@ -75,5 +90,7 @@ completed=$(curl -fsS "$API/metrics" | awk '$1 == "eop_orders{status=\"COMPLETED
 [ "${completed:-0}" -ge 1 ] || { echo "FAIL: eop_orders{status=COMPLETED} = ${completed:-missing}"; exit 1; }
 pending=$(curl -fsS "$DASH/metrics" | awk '$1 == "eop_dead_letters{status=\"pending\"}" {print $2}')
 [ "${pending:-0}" -ge 1 ] || { echo "FAIL: eop_dead_letters{status=pending} = ${pending:-missing}"; exit 1; }
-echo "ok   /metrics on every service (completed=$completed, dead letters pending=$pending)"
+cancels=$(curl -fsS "$API/metrics" | awk '$1 == "eop_order_cancel_requests_total{result=\"accepted\"}" {print $2}')
+[ "$cancel_code" = 200 ] || [ "${cancels:-0}" -ge 1 ] || { echo "FAIL: eop_order_cancel_requests_total{result=accepted} = ${cancels:-missing}"; exit 1; }
+echo "ok   /metrics on every service (completed=$completed, dead letters pending=$pending, cancels accepted=$cancels)"
 echo "smoke test passed"
