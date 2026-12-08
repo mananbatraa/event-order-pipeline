@@ -14,6 +14,13 @@
 // everything that may have happened (a late reply could still be in flight,
 // so the compensations cover the step being waited for too), and a stuck
 // COMPENSATING state re-sends its outstanding compensations.
+//
+// A customer can cancel an order that has not completed. CancelRequested
+// works like a forward-step timeout: the saga stops where it is and
+// compensates every step that may have happened, including the one in
+// flight. A COMPLETED order cannot be cancelled (it shipped), and an order
+// already COMPENSATING or CANCELLED is on its way out, so the request has
+// nothing to do.
 package saga
 
 import (
@@ -102,6 +109,16 @@ type Decision struct {
 // directly in the order service's database.
 const Timeout = "saga.timeout"
 
+// CancelRequested is the event type the order API applies when a customer
+// cancels an order. Like Timeout it is not a broker subject: the API applies
+// it in the order service's database, under the same row lock the
+// orchestrator takes, so it never interleaves with a participant reply.
+const CancelRequested = "order.cancel_requested"
+
+// CancelledByCustomer is the failure reason of a customer cancellation; a
+// reason given by the customer is appended after a colon.
+const CancelledByCustomer = "cancelled by customer"
+
 // compensate maps each compensation to the command that performs it.
 var compensate = map[Compensation]Command{
 	ReleaseInventory: SendRelease,
@@ -131,6 +148,9 @@ func Apply(s State, ev Event) Decision {
 	}
 	if ev.Type == Timeout {
 		return timeout(s)
+	}
+	if ev.Type == CancelRequested {
+		return cancel(s, ev.Reason)
 	}
 	switch s.Status {
 	case Pending:
@@ -182,13 +202,10 @@ func Apply(s State, ev Event) Decision {
 // something it never did as a tombstone that refuses the late command.
 func timeout(s State) Decision {
 	why := fmt.Sprintf("timed out in %s", s.Status)
+	if undo, waitingFor := inFlightUndo(s.Status); undo != nil {
+		return startCompensating(why+" waiting for "+waitingFor, undo...)
+	}
 	switch s.Status {
-	case Pending:
-		return startCompensating(why+" waiting for inventory", ReleaseInventory)
-	case Reserved:
-		return startCompensating(why+" waiting for payment", RefundPayment, ReleaseInventory)
-	case Paid:
-		return startCompensating(why+" waiting for shipping", CancelShipment, RefundPayment, ReleaseInventory)
 	case Compensating:
 		// Compensations cannot be abandoned: re-send what is outstanding
 		// (every compensation is idempotent) and wait again.
@@ -199,6 +216,39 @@ func timeout(s State) Decision {
 		return Decision{Next: State{Status: Compensating, Pending: slices.Clone(s.Pending), Reason: s.Reason}, Commands: cmds, Retry: true}
 	}
 	return Decision{Next: s, Ignored: true, Why: fmt.Sprintf("no timeout rule for %s", s.Status)}
+}
+
+// inFlightUndo returns the compensations that undo every step an order in
+// forward state st may have taken, including the step it is waiting for,
+// and the participant it is waiting for. It returns nil for other states.
+func inFlightUndo(st Status) (undo []Compensation, waitingFor string) {
+	switch st {
+	case Pending:
+		return []Compensation{ReleaseInventory}, "inventory"
+	case Reserved:
+		return []Compensation{RefundPayment, ReleaseInventory}, "payment"
+	case Paid:
+		return []Compensation{CancelShipment, RefundPayment, ReleaseInventory}, "shipping"
+	}
+	return nil, ""
+}
+
+// cancel decides what a customer's cancellation does in state s
+// (non-terminal). The step in flight may still complete after the saga
+// gives up, exactly as after a timeout, so the same compensations apply.
+func cancel(s State, customerReason string) Decision {
+	if s.Status == Compensating {
+		return Decision{Next: s, Ignored: true, Why: "order is already being cancelled"}
+	}
+	undo, _ := inFlightUndo(s.Status)
+	if undo == nil {
+		return Decision{Next: s, Ignored: true, Why: fmt.Sprintf("cannot cancel in %s", s.Status)}
+	}
+	why := CancelledByCustomer
+	if customerReason != "" {
+		why += ": " + customerReason
+	}
+	return startCompensating(why, undo...)
 }
 
 func reason(ev Event, def string) string {

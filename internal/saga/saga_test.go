@@ -68,6 +68,26 @@ func TestApplyTransitions(t *testing.T) {
 			Event{Type: messaging.EvtInventoryReserved},
 			State{Status: Compensating, Pending: []Compensation{ReleaseInventory}, Reason: "t"}, nil, true},
 
+		{"cancel in pending releases", State{Status: Pending}, Event{Type: CancelRequested},
+			State{Status: Compensating, Pending: []Compensation{ReleaseInventory}, Reason: "cancelled by customer"},
+			[]Command{SendRelease}, false},
+		{"cancel in reserved refunds and releases", State{Status: Reserved}, Event{Type: CancelRequested, Reason: "changed my mind"},
+			State{Status: Compensating, Pending: []Compensation{RefundPayment, ReleaseInventory}, Reason: "cancelled by customer: changed my mind"},
+			[]Command{SendRefund, SendRelease}, false},
+		{"cancel in paid undoes everything", State{Status: Paid}, Event{Type: CancelRequested},
+			State{Status: Compensating, Pending: []Compensation{CancelShipment, RefundPayment, ReleaseInventory}, Reason: "cancelled by customer"},
+			[]Command{SendCancel, SendRefund, SendRelease}, false},
+		{"cancel while compensating ignored", State{Status: Compensating, Pending: []Compensation{ReleaseInventory}, Reason: "declined"},
+			Event{Type: CancelRequested},
+			State{Status: Compensating, Pending: []Compensation{ReleaseInventory}, Reason: "declined"}, nil, true},
+		{"cancel after completion ignored", State{Status: Completed}, Event{Type: CancelRequested},
+			State{Status: Completed}, nil, true},
+		{"cancel after cancellation ignored", State{Status: Cancelled, Reason: "x"}, Event{Type: CancelRequested},
+			State{Status: Cancelled, Reason: "x"}, nil, true},
+		{"late shipment after cancel ignored", State{Status: Compensating, Pending: []Compensation{CancelShipment, RefundPayment, ReleaseInventory}, Reason: "cancelled by customer"},
+			Event{Type: messaging.EvtShipmentScheduled},
+			State{Status: Compensating, Pending: []Compensation{CancelShipment, RefundPayment, ReleaseInventory}, Reason: "cancelled by customer"}, nil, true},
+
 		{"duplicate reply ignored", State{Status: Reserved}, Event{Type: messaging.EvtInventoryReserved},
 			State{Status: Reserved}, nil, true},
 		{"late reply after cancel ignored", State{Status: Cancelled, Reason: "x"}, Event{Type: messaging.EvtPaymentSucceeded},
@@ -357,5 +377,103 @@ func TestSagaTimeoutProperties(t *testing.T) {
 		default:
 			t.Fatalf("saga %d ended in %s", i, state.Status)
 		}
+	}
+}
+
+// TestSagaCancelProperties is TestSagaTimeoutProperties with customers
+// cancelling at random moments as well: while the step in flight is still
+// queued, after the participant did it but before its reply arrived, and
+// while late replies race the compensations. An order whose cancellation was
+// accepted must end CANCELLED with nothing held; a refused cancellation
+// leaves the saga untouched.
+func TestSagaCancelProperties(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 5)) //nolint:gosec // deterministic test
+	type msg struct {
+		cmd   Command
+		reply *Event
+	}
+	accepted, refused := 0, 0
+	for i := range 5000 {
+		d := Start()
+		state := d.Next
+		var p participants
+		var inflight []msg
+		send := func(cmds []Command) {
+			for _, c := range cmds {
+				if c != EmitComplete && c != EmitCancel {
+					inflight = append(inflight, msg{cmd: c})
+				}
+			}
+		}
+		send(d.Commands)
+		cancelAccepted := false
+		for steps := 0; ; steps++ {
+			if steps > 1000 {
+				t.Fatalf("saga %d did not settle: %+v %+v", i, state, p)
+			}
+			if rng.IntN(6) == 0 {
+				prev := state
+				d := Apply(state, Event{Type: CancelRequested, Reason: "changed my mind"})
+				if d.Ignored {
+					refused++
+					if d.Next.Status != prev.Status || len(d.Commands) != 0 {
+						t.Fatalf("refused cancel changed saga %d", i)
+					}
+					if !prev.Status.Terminal() && prev.Status != Compensating {
+						t.Fatalf("saga %d refused a cancel in %s", i, prev.Status)
+					}
+				} else {
+					accepted++
+					cancelAccepted = true
+					state = d.Next
+					send(d.Commands)
+				}
+				continue
+			}
+			if len(inflight) == 0 {
+				if state.Status.Terminal() {
+					break
+				}
+				d := Apply(state, Event{Type: Timeout})
+				state = d.Next
+				send(d.Commands)
+				continue
+			}
+			k := rng.IntN(len(inflight))
+			m := inflight[k]
+			inflight = slices.Delete(inflight, k, k+1)
+			if m.reply == nil {
+				ev := p.handle(m.cmd, rng.IntN(6) == 0)
+				inflight = append(inflight, msg{cmd: m.cmd, reply: &ev})
+				continue
+			}
+			d := Apply(state, *m.reply)
+			if d.Ignored {
+				continue
+			}
+			state = d.Next
+			send(d.Commands)
+		}
+		switch state.Status {
+		case Completed:
+			if cancelAccepted {
+				t.Fatalf("saga %d completed after accepting a cancel", i)
+			}
+			if p.inventory != "reserved" || p.payment != "captured" || p.shipping != "scheduled" {
+				t.Fatalf("saga %d completed with participants %+v", i, p)
+			}
+		case Cancelled:
+			if p.inventory == "reserved" || p.payment == "captured" || p.shipping == "scheduled" {
+				t.Fatalf("saga %d cancelled but participants still hold %+v (reason %q)", i, p, state.Reason)
+			}
+			if cancelAccepted && state.Reason != "cancelled by customer: changed my mind" {
+				t.Fatalf("saga %d reason %q after an accepted cancel", i, state.Reason)
+			}
+		default:
+			t.Fatalf("saga %d ended in %s", i, state.Status)
+		}
+	}
+	if accepted == 0 || refused == 0 {
+		t.Fatalf("accepted %d, refused %d: both paths must be exercised", accepted, refused)
 	}
 }
