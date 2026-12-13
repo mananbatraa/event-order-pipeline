@@ -134,6 +134,9 @@ type Common struct {
 	OutboxBatchSize    int
 	OutboxPollInterval time.Duration
 	OutboxRetention    time.Duration
+	// OutboxMaxInFlight is how many relay publishes may await their ack at
+	// once; 1 publishes one message per broker round trip.
+	OutboxMaxInFlight int
 
 	// OTLPEndpoint is where traces are exported (OTLP/HTTP); empty disables
 	// export but keeps trace-context propagation.
@@ -157,6 +160,7 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 		OutboxBatchSize:     e.Int("OUTBOX_BATCH_SIZE", 100),
 		OutboxPollInterval:  e.Duration("OUTBOX_POLL_INTERVAL", time.Second),
 		OutboxRetention:     e.Duration("OUTBOX_RETENTION", 24*time.Hour),
+		OutboxMaxInFlight:   e.Int("OUTBOX_MAX_IN_FLIGHT", 64),
 		OTLPEndpoint: e.String("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
 			e.String("OTEL_EXPORTER_OTLP_ENDPOINT", "")),
 		TraceSampleRatio: e.Float("OTEL_TRACES_SAMPLER_ARG", 1),
@@ -178,6 +182,9 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 	}
 	if c.OutboxBatchSize < 1 {
 		e.errs = append(e.errs, "OUTBOX_BATCH_SIZE must be at least 1")
+	}
+	if c.OutboxMaxInFlight < 1 {
+		e.errs = append(e.errs, "OUTBOX_MAX_IN_FLIGHT must be at least 1")
 	}
 	return c
 }

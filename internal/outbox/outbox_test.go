@@ -39,7 +39,7 @@ func (p *memPublisher) published() []string {
 	return append([]string(nil), p.ids...)
 }
 
-func enqueue(t *testing.T, pool *pgxpool.Pool, n int, commit bool) []string {
+func enqueue(t testing.TB, pool *pgxpool.Pool, n int, commit bool) []string {
 	t.Helper()
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)

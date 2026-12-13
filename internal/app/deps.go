@@ -106,6 +106,7 @@ func (d *Deps) Relay(schema string) Component {
 		BatchSize:    d.Cfg.OutboxBatchSize,
 		PollInterval: d.Cfg.OutboxPollInterval,
 		Retention:    d.Cfg.OutboxRetention,
+		MaxInFlight:  d.Cfg.OutboxMaxInFlight,
 		OnPublished:  d.Metrics.RelayHook(schema),
 	}
 	return Component{Name: "outbox relay " + schema, Run: r.Run}

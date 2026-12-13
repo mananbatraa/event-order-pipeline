@@ -83,13 +83,18 @@ func Connect(url, name string) (*nats.Conn, jetstream.JetStream, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect nats %s: %w", url, err)
 	}
-	js, err := jetstream.New(nc)
+	// Async publishes (the outbox relay's pipelined path) resolve with
+	// ErrAsyncPublishTimeout instead of waiting forever for a lost ack.
+	js, err := jetstream.New(nc, jetstream.WithPublishAsyncTimeout(AsyncPublishTimeout))
 	if err != nil {
 		nc.Close()
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
 	return nc, js, nil
 }
+
+// AsyncPublishTimeout bounds how long an async publish waits for its ack.
+const AsyncPublishTimeout = 10 * time.Second
 
 // Publisher publishes raw messages to JetStream with a dedup id.
 type Publisher struct {
@@ -99,13 +104,37 @@ type Publisher struct {
 // Publish sends data on subject. msgID becomes the Nats-Msg-Id header so the
 // broker drops a re-publish inside the stream's duplicate window.
 func (p Publisher) Publish(ctx context.Context, subject, msgID string, data []byte, headers map[string]string) error {
+	if _, err := p.JS.PublishMsg(ctx, newMsg(subject, data, headers), jetstream.WithMsgID(msgID)); err != nil {
+		return fmt.Errorf("publish %s: %w", subject, err)
+	}
+	return nil
+}
+
+// PublishAsync sends like Publish but returns as soon as the message is
+// written to the connection. wait blocks until the broker acks (or rejects)
+// it, or ctx ends. Messages sent on one connection are stored in send order.
+func (p Publisher) PublishAsync(subject, msgID string, data []byte, headers map[string]string) (wait func(context.Context) error, err error) {
+	f, err := p.JS.PublishMsgAsync(newMsg(subject, data, headers), jetstream.WithMsgID(msgID))
+	if err != nil {
+		return nil, fmt.Errorf("publish %s: %w", subject, err)
+	}
+	return func(ctx context.Context) error {
+		select {
+		case <-f.Ok():
+			return nil
+		case err := <-f.Err():
+			return fmt.Errorf("publish %s: %w", subject, err)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, nil
+}
+
+func newMsg(subject string, data []byte, headers map[string]string) *nats.Msg {
 	msg := nats.NewMsg(subject)
 	msg.Data = data
 	for k, v := range headers {
 		msg.Header.Set(k, v)
 	}
-	if _, err := p.JS.PublishMsg(ctx, msg, jetstream.WithMsgID(msgID)); err != nil {
-		return fmt.Errorf("publish %s: %w", subject, err)
-	}
-	return nil
+	return msg
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,6 +27,15 @@ type Publisher interface {
 	Publish(ctx context.Context, subject, msgID string, data []byte, headers map[string]string) error
 }
 
+// AsyncPublisher is a Publisher that can pipeline: PublishAsync hands the
+// message to the broker connection without waiting, and wait blocks for the
+// broker's verdict. Messages sent on one connection must be stored in send
+// order (true for one NATS connection publishing to one JetStream stream).
+type AsyncPublisher interface {
+	Publisher
+	PublishAsync(subject, msgID string, data []byte, headers map[string]string) (wait func(context.Context) error, err error)
+}
+
 // Relay moves committed outbox rows to the broker in insertion order.
 //
 // Only one relay per schema publishes at a time: it holds a session advisory
@@ -42,6 +52,11 @@ type Relay struct {
 	PollInterval time.Duration
 	// Retention is how long published rows are kept; 0 keeps them forever.
 	Retention time.Duration
+	// MaxInFlight is how many publishes may await their broker ack at once
+	// when Publisher is an AsyncPublisher (default 64). 1 publishes one
+	// message per round trip, which keeps strict commit order even across a
+	// publish failure; see RelayBatch.
+	MaxInFlight int
 
 	// OnPublished, if set, is called after each batch is marked published.
 	OnPublished func(n int)
@@ -62,6 +77,9 @@ func (r *Relay) defaults() {
 	}
 	if r.Logger == nil {
 		r.Logger = slog.Default()
+	}
+	if r.MaxInFlight <= 0 {
+		r.MaxInFlight = 64
 	}
 }
 
@@ -164,8 +182,17 @@ type row struct {
 }
 
 // RelayBatch publishes up to BatchSize unpublished rows in id order and marks
-// the published ones. It stops at the first publish failure so later rows
-// never overtake an earlier one. It returns the number published.
+// the published ones. It returns the number published.
+//
+// With an AsyncPublisher and MaxInFlight > 1 the publishes are pipelined: up
+// to MaxInFlight messages wait for their acks at once, so a batch costs about
+// one broker round trip instead of one per message. Order is unchanged in the
+// normal case (one connection, stored in send order). When a publish fails
+// the relay stops sending, waits for what is already in flight, marks every
+// row the broker acknowledged and records the error on the ones it did not;
+// those are retried first on the next batch. So a failure can let at most
+// MaxInFlight-1 later messages land before an earlier one's retry. Set
+// MaxInFlight to 1 for strict "stop at the first failure" ordering.
 //
 // A crash after publishing but before the commit republishes those rows on
 // the next run; the broker's dedup window and consumer inboxes absorb that.
@@ -204,24 +231,31 @@ func (r *Relay) RelayBatch(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	published := make([]int64, 0, len(batch))
-	var pubErr error
-	var failed row
-	for _, rw := range batch {
-		if err := r.publish(ctx, rw); err != nil {
-			pubErr, failed = err, rw
-			break
+	var res []result
+	if ap, ok := r.Publisher.(AsyncPublisher); ok && r.MaxInFlight > 1 {
+		res = r.publishPipelined(ctx, ap, batch)
+	} else {
+		res = r.publishSequential(ctx, batch)
+	}
+
+	published := make([]int64, 0, len(res))
+	var firstErr error
+	var firstFailed row
+	for _, rs := range res {
+		if rs.err == nil {
+			published = append(published, rs.row.id)
+			continue
 		}
-		published = append(published, rw.id)
+		if firstErr == nil {
+			firstErr, firstFailed = rs.err, rs.row
+		}
+		if _, err := tx.Exec(ctx, "UPDATE "+table+" SET attempts = attempts + 1, last_error = $2 WHERE id = $1", rs.row.id, rs.err.Error()); err != nil {
+			return 0, fmt.Errorf("record publish error: %w", err)
+		}
 	}
 	if len(published) > 0 {
 		if _, err := tx.Exec(ctx, "UPDATE "+table+" SET published_at = now(), attempts = attempts + 1 WHERE id = ANY($1)", published); err != nil {
 			return 0, fmt.Errorf("mark published: %w", err)
-		}
-	}
-	if pubErr != nil {
-		if _, err := tx.Exec(ctx, "UPDATE "+table+" SET attempts = attempts + 1, last_error = $2 WHERE id = $1", failed.id, pubErr.Error()); err != nil {
-			return 0, fmt.Errorf("record publish error: %w", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -230,20 +264,94 @@ func (r *Relay) RelayBatch(ctx context.Context) (int, error) {
 	if r.OnPublished != nil && len(published) > 0 {
 		r.OnPublished(len(published))
 	}
-	if pubErr != nil {
-		return len(published), fmt.Errorf("publish outbox message %s: %w", failed.messageID, pubErr)
+	if firstErr != nil {
+		return len(published), fmt.Errorf("publish outbox message %s: %w", firstFailed.messageID, firstErr)
 	}
 	return len(published), nil
+}
+
+// result is the outcome of one attempted publish. Rows never sent have none.
+type result struct {
+	row row
+	err error
+}
+
+// publishSequential waits for each ack before sending the next message and
+// stops at the first failure.
+func (r *Relay) publishSequential(ctx context.Context, batch []row) []result {
+	res := make([]result, 0, len(batch))
+	for _, rw := range batch {
+		err := r.publish(ctx, rw)
+		res = append(res, result{row: rw, err: err})
+		if err != nil {
+			break
+		}
+	}
+	return res
+}
+
+// publishPipelined keeps up to MaxInFlight publishes awaiting their acks. It
+// stops sending at the first failure but still collects every ack already in
+// flight, because those messages may be stored.
+func (r *Relay) publishPipelined(ctx context.Context, ap AsyncPublisher, batch []row) []result {
+	type inflight struct {
+		idx  int
+		wait func(context.Context) error
+		span trace.Span
+	}
+	res := make([]result, 0, len(batch))
+	queue := make([]inflight, 0, r.MaxInFlight)
+	failed := false
+	settle := func(f inflight) {
+		err := f.wait(ctx)
+		tracing.End(f.span, err)
+		res = append(res, result{row: batch[f.idx], err: err})
+		if err != nil {
+			failed = true
+		}
+	}
+	for i, rw := range batch {
+		if failed {
+			break
+		}
+		if len(queue) == r.MaxInFlight {
+			settle(queue[0])
+			queue = queue[1:]
+			if failed {
+				break
+			}
+		}
+		pctx, span := r.startSpan(ctx, rw)
+		wait, err := ap.PublishAsync(rw.subject, rw.messageID.String(), rw.body, tracing.Merge(pctx, rw.headers))
+		if err != nil {
+			tracing.End(span, err)
+			res = append(res, result{row: rw, err: err})
+			failed = true
+			break
+		}
+		queue = append(queue, inflight{idx: i, wait: wait, span: span})
+	}
+	for _, f := range queue {
+		settle(f)
+	}
+	// Acks are collected in send order except a send error, which is
+	// appended before the queue drains; restore id order.
+	sort.Slice(res, func(a, b int) bool { return res[a].row.id < res[b].row.id })
+	return res
+}
+
+func (r *Relay) startSpan(ctx context.Context, rw row) (context.Context, trace.Span) {
+	return tracing.Tracer().Start(tracing.Extract(ctx, rw.headers), "publish "+rw.subject,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(tracing.MessageAttrs(rw.subject, rw.messageID.String())...),
+		trace.WithAttributes(attribute.String("outbox.schema", r.Schema), attribute.Int64("outbox.id", rw.id)))
 }
 
 // publish sends one row inside a producer span that continues the trace
 // stored in the row's headers; the published message carries the span's own
 // context so consumers become its children.
 func (r *Relay) publish(ctx context.Context, rw row) error {
-	pctx, span := tracing.Tracer().Start(tracing.Extract(ctx, rw.headers), "publish "+rw.subject,
-		trace.WithSpanKind(trace.SpanKindProducer),
-		trace.WithAttributes(tracing.MessageAttrs(rw.subject, rw.messageID.String())...),
-		trace.WithAttributes(attribute.String("outbox.schema", r.Schema), attribute.Int64("outbox.id", rw.id)))
+	pctx, span := r.startSpan(ctx, rw)
 	err := r.Publisher.Publish(pctx, rw.subject, rw.messageID.String(), rw.body, tracing.Merge(pctx, rw.headers))
 	tracing.End(span, err)
 	return err

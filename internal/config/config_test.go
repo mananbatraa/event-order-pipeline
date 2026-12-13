@@ -15,7 +15,7 @@ func TestLoadCommonDefaults(t *testing.T) {
 	}
 	if c.HTTPAddr != ":9000" || c.NATSURL != "nats://127.0.0.1:4222" || c.ConsumerMaxAttempts != 5 ||
 		c.OutboxPollInterval != time.Second || c.LogLevel != slog.LevelInfo || c.ServiceName != "svc" ||
-		c.ConsumerWorkers != 8 || c.DBMaxConns != 20 {
+		c.ConsumerWorkers != 8 || c.DBMaxConns != 20 || c.OutboxMaxInFlight != 64 {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
 }
@@ -31,14 +31,14 @@ func TestLoadCommonOverridesAndErrors(t *testing.T) {
 		t.Fatalf("overrides wrong: %+v err=%v", c, e.Err())
 	}
 
-	bad := FromMap(map[string]string{"CONSUMER_MAX_ATTEMPTS": "zero", "OUTBOX_POLL_INTERVAL": "soon", "LOG_LEVEL": "loud", "OUTBOX_BATCH_SIZE": "0",
+	bad := FromMap(map[string]string{"CONSUMER_MAX_ATTEMPTS": "zero", "OUTBOX_POLL_INTERVAL": "soon", "LOG_LEVEL": "loud", "OUTBOX_BATCH_SIZE": "0", "OUTBOX_MAX_IN_FLIGHT": "0",
 		"CONSUMER_WORKERS": "0", "DB_MAX_CONNS": "-1"})
 	LoadCommon(bad, "svc", ":1")
 	err := bad.Err()
 	if err == nil {
 		t.Fatal("expected errors")
 	}
-	for _, want := range []string{"DATABASE_URL is required", "CONSUMER_MAX_ATTEMPTS", "OUTBOX_POLL_INTERVAL", "LOG_LEVEL", "OUTBOX_BATCH_SIZE", "CONSUMER_WORKERS", "DB_MAX_CONNS"} {
+	for _, want := range []string{"DATABASE_URL is required", "CONSUMER_MAX_ATTEMPTS", "OUTBOX_POLL_INTERVAL", "LOG_LEVEL", "OUTBOX_BATCH_SIZE", "OUTBOX_MAX_IN_FLIGHT", "CONSUMER_WORKERS", "DB_MAX_CONNS"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q missing %q", err, want)
 		}
