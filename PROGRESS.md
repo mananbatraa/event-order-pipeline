@@ -154,3 +154,24 @@ Done:
 Test status: `go test -race ./...` passes: 117 top-level tests (166 incl. subtests). golangci-lint v2.15: 0 issues.
 
 Next ideas: Grafana panel for cancel requests; partial cancellation (one line of a multi-line order).
+
+## Improvement — Dec 13, 1:20 PM (Phoenix): pipelined outbox relay
+
+Done:
+- The relay waited for every JetStream ack before sending the next message, so its drain rate was one message per
+  broker round trip. `outbox.AsyncPublisher` + `messaging.Publisher.PublishAsync` (JetStream async publish,
+  `WithPublishAsyncTimeout` 10s so a lost ack resolves) let `RelayBatch` keep up to `MaxInFlight` acks outstanding
+  (`OUTBOX_MAX_IN_FLIGHT`, default 64). One connection, stored in send order, so commit order holds normally.
+- Failure semantics: stop sending at the first failure (nack or send error), still collect everything in flight,
+  mark the acked rows, record `last_error` on each failed row, leave unsent rows untouched; the failed row is retried
+  first next batch. `MaxInFlight=1` (or a plain Publisher) keeps the strict sequential path. One producer span per
+  message, ended with the broker's verdict.
+- `BenchmarkRelayDrain` with `testutil.LatencyProxy` (TCP proxy adding RTT): 1 ms RTT 374 -> 13,900 msgs/s (37x),
+  5 ms 143 -> 7,200 (50x), loopback 8,000 -> 36,400. README: drain-rate table, design decision (incl. why not NATS
+  atomic batches), guarantee table, config row, test table.
+- Tests: 5 pipelined relay tests (round-trip overlap + in-flight bound, nack mid-window, send error, strict mode,
+  spans), real-JetStream ordering of a 500-row backlog, `TestPublishAsync`, config default/validation.
+
+Test status: `go test -race ./...` passes: 124 top-level tests. golangci-lint v2.15: 0 issues.
+
+Next ideas: Grafana panel for cancel requests; inbox retention (inbox tables grow forever).

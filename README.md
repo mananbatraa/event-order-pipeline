@@ -151,7 +151,7 @@ stock, money or shipment, and only completed orders refuse one.
 | Hop | Mechanism | Guarantee |
 | --- | --- | --- |
 | state change → outbox | same Postgres transaction | a message exists iff its state change committed |
-| outbox → JetStream | relay holds a `pg_try_advisory_lock`, publishes in id order, marks rows published | at-least-once, in commit order per service |
+| outbox → JetStream | relay holds a `pg_try_advisory_lock`, publishes in id order with up to 64 acks in flight on one connection, marks acked rows published | at-least-once, in commit order per service (a failed publish can be overtaken by at most 63 messages already in flight; `OUTBOX_MAX_IN_FLIGHT=1` makes it strict) |
 | relay crash after publish, before marking | `Nats-Msg-Id` = envelope id, 10 min dedup window | broker drops the re-publish |
 | JetStream → consumer | durable pull consumer, explicit ack | at-least-once |
 | consumer side effects | `(consumer, message_id)` inbox row in the same transaction as the effects | effectively once |
@@ -244,6 +244,7 @@ All services read environment variables:
 | `HANDLER_TIMEOUT` | `10s` | per-message handler deadline |
 | `OUTBOX_BATCH_SIZE` / `OUTBOX_POLL_INTERVAL` | `100` / `1s` | relay batch size; fallback poll when no NOTIFY arrives |
 | `OUTBOX_RETENTION` | `24h` | how long published outbox rows are kept |
+| `OUTBOX_MAX_IN_FLIGHT` | `64` | relay publishes awaiting their JetStream ack at once; `1` = one message per round trip, strict order across failures |
 | `CONSUMER_WORKERS` | `8` | concurrent handlers per consumer, sharded by order id |
 | `DB_MAX_CONNS` | `20` | Postgres pool size per service |
 | `SAGA_STEP_TIMEOUT` | `60s` | order-service: how long a forward step may wait before the saga compensates |
@@ -411,6 +412,25 @@ CARRIER_FAILURE_RATE=0` to reproduce the numbers above.
 Reproduce: `docker compose up -d --build`, then `CONSUMER_WORKERS=1 docker compose up -d` to compare, and
 `go run ./cmd/loadgen -n 1000 -c 32` (add `-rate 100` for a steady load, `-json` for machine-readable output).
 
+### Outbox relay drain rate
+
+How fast the relay empties a backlog (say, after a broker outage), from `BenchmarkRelayDrain`: 2,000 committed
+rows, real Postgres and JetStream, 500 rows per batch, with a TCP proxy adding the given round-trip time between
+the relay and NATS. The proxy's timers add roughly another millisecond per round trip, so absolute numbers at
+1 ms and 5 ms are pessimistic; the ratios are the point.
+
+| Added RTT | 1 in flight (before) | 64 in flight (default) | 256 in flight |
+| --- | --- | --- | --- |
+| none (loopback) | 8,000 msgs/s | 36,400 msgs/s (4.5x) | 40,400 msgs/s |
+| 1 ms | 374 msgs/s | 13,900 msgs/s (37x) | 29,400 msgs/s |
+| 5 ms | 143 msgs/s | 7,200 msgs/s (50x) | 21,300 msgs/s |
+
+Before, the relay was bound by the round trip, not by Postgres or NATS: a broker in another availability zone
+would have capped every service's outbox at a few hundred messages per second, so a backlog of 100,000 rows built
+up during an outage would take minutes to drain while new orders queued behind it. Raise `OUTBOX_MAX_IN_FLIGHT`
+on high-latency links. Reproduce: `go test -run '^$' -bench RelayDrain -benchtime 3x ./internal/outbox/`
+(needs `TEST_DATABASE_URL`).
+
 ## Design decisions
 
 - **Orchestration over choreography.** With three participants and two compensation paths, a single state machine
@@ -420,8 +440,17 @@ Reproduce: `docker compose up -d --build`, then `CONSUMER_WORKERS=1 docker compo
   embeddable server (so integration tests need no containers) fit a work-queue style pipeline. Kafka's partitioned
   log would add ordering per key but force retry topics for backoff.
 - **One active relay per schema.** Parallel `SKIP LOCKED` relays would publish faster but out of commit order. The
-  relay holds a session advisory lock; standbys take over within one poll interval if it dies. The relay stops a
-  batch at the first publish failure so a later message never overtakes an earlier one.
+  relay holds a session advisory lock; standbys take over within one poll interval if it dies.
+- **Pipelined relay publishes.** Waiting for each JetStream ack before sending the next message caps the relay at
+  one message per broker round trip (about 370 messages/s over a 1 ms link). The relay instead keeps up to
+  `OUTBOX_MAX_IN_FLIGHT` publishes in flight on its single connection, which JetStream stores in send order, so
+  the normal case keeps commit order at 37x the drain rate over that link. The cost is at failure time: once a publish fails the
+  relay stops sending, but messages already in flight behind it may be stored first. The relay marks those (they
+  are in the stream) and retries the failed one first in the next batch, so at most 63 messages can overtake it.
+  That is safe here because a message overtaken this way belongs to a different order or is an idempotent
+  compensation; set `OUTBOX_MAX_IN_FLIGHT=1` for the old strict "stop at the first failure" behaviour. NATS 2.12's
+  atomic batch publish was considered and rejected: NATS rejects a whole batch that contains a duplicate message, and
+  re-publishing already stored rows is exactly the crash-after-publish case, so the relay could wedge.
 - **Inbox, not just broker dedup.** The broker's window is minutes long and only covers re-publishes. Redeliveries
   after a crash, replays from the DLQ and duplicate publishes outside the window all reach the handler; the inbox row
   in the handler's own transaction is what makes them harmless. The chaos test publishes every message twice under
@@ -463,7 +492,7 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | Payment, shipping | refund before charge voids it and refuses the late charge without calling the gateway; refund finds and returns a capture the service never recorded; gateway void and carrier cancel semantics |
 | Inventory | reserve takes stock and replies; a re-sent command (new message id) answers the recorded outcome without taking stock twice; a rejected line rolls back the lines locked before it; release returns stock exactly once; release before reserve leaves a tombstone that refuses the late reserve; invalid quantities and unknown commands are permanent errors; 20 orders racing for the same SKUs in opposite line order never oversell and never deadlock |
 | DLQ store | the recorder is idempotent per DLQ stream sequence and takes ids from the envelope; replay publishes on the original subject with a fresh broker dedup id and resolves the row; a failed publish leaves it pending; replay and discard refuse resolved or missing dead letters; 8 concurrent replays publish once; list filters, limits and counts |
-| Outbox | only committed rows are relayed, in order; stop-and-resume on publish failure; NOTIFY wake-up; crash-after-publish republish de-duplicated by JetStream; only one of two relays active; retention cleanup |
+| Outbox | only committed rows are relayed, in order; stop-and-resume on publish failure; pipelined publishing overlaps round trips, never exceeds its in-flight limit, stores a 500-message backlog in exact commit order in a real JetStream, and on a rejected or unsendable message marks only what the broker acknowledged and retries the failure before the unsent rest; `MaxInFlight=1` stays strict; one span per publish with the broker's verdict; NOTIFY wake-up; crash-after-publish republish de-duplicated by JetStream; only one of two relays active; retention cleanup |
 | Inbox | duplicates skipped; failed handlers leave no record; 8 concurrent duplicates processed once |
 | Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order |
 | End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds |
