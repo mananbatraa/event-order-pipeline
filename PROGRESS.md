@@ -175,3 +175,25 @@ Done:
 Test status: `go test -race ./...` passes: 124 top-level tests. golangci-lint v2.15: 0 issues.
 
 Next ideas: Grafana panel for cancel requests; inbox retention (inbox tables grow forever).
+
+## Improvement — Dec 19, 1:20 PM (Phoenix): inbox retention
+
+Done:
+- The inbox tables (one row per processed message per consumer) grew forever. `inbox.Pruner` deletes rows older
+  than `INBOX_RETENTION` (default 14d, `0` = keep forever) every `INBOX_PRUNE_INTERVAL` (5m), oldest first, in
+  batches of `INBOX_PRUNE_BATCH` (1000) per short transaction, under a per-schema `pg_try_advisory_xact_lock` so
+  replicas take turns. Runs as a component in all four services.
+- Safety: config refuses a retention shorter than the pipeline stream's max age (`messaging.PipelineMaxAge`, 7d),
+  because the stream can redeliver anything it still holds; rows whose message has a pending dead letter for the
+  same consumer are never pruned (a DLQ replay can arrive weeks later). Cutoff uses the database clock.
+- Migration 0006: `processed_at` index on each inbox, partial index on pending dead letters by (message_id, consumer).
+- Metrics: `eop_inbox_pruned_total{schema}`, scrape-time `eop_inbox_oldest_seconds{schema}`; alert
+  `EOPInboxRetentionStalled` (oldest row > 15d for 1h) with a promtool test; two Grafana panels.
+- Benchmark (README): 1M rows, 500k expired, pruned in 4.5 s (~110k rows/s); plan is an index scan + anti-join.
+- Tests: 7 pruner tests (window, batches, pending-dead-letter guard, redelivery after prune, disabled, run loop,
+  4 concurrent replicas) + lock-yield internal test, config bounds table, collector and hook assertions.
+
+Test status: `go test -race ./...` passes: 133 top-level tests (182 incl. subtests). golangci-lint v2.15: 0 issues.
+promtool: config + rule tests pass (10 rules).
+
+Next ideas: Grafana panel for cancel requests; partition inbox by day at very high volume.
