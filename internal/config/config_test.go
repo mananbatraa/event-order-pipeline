@@ -15,7 +15,8 @@ func TestLoadCommonDefaults(t *testing.T) {
 	}
 	if c.HTTPAddr != ":9000" || c.NATSURL != "nats://127.0.0.1:4222" || c.ConsumerMaxAttempts != 5 ||
 		c.OutboxPollInterval != time.Second || c.LogLevel != slog.LevelInfo || c.ServiceName != "svc" ||
-		c.ConsumerWorkers != 8 || c.DBMaxConns != 20 || c.OutboxMaxInFlight != 64 {
+		c.ConsumerWorkers != 8 || c.DBMaxConns != 20 || c.OutboxMaxInFlight != 64 ||
+		c.InboxRetention != 14*24*time.Hour || c.InboxPruneInterval != 5*time.Minute || c.InboxPruneBatch != 1000 {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
 }
@@ -32,13 +33,13 @@ func TestLoadCommonOverridesAndErrors(t *testing.T) {
 	}
 
 	bad := FromMap(map[string]string{"CONSUMER_MAX_ATTEMPTS": "zero", "OUTBOX_POLL_INTERVAL": "soon", "LOG_LEVEL": "loud", "OUTBOX_BATCH_SIZE": "0", "OUTBOX_MAX_IN_FLIGHT": "0",
-		"CONSUMER_WORKERS": "0", "DB_MAX_CONNS": "-1"})
+		"CONSUMER_WORKERS": "0", "DB_MAX_CONNS": "-1", "INBOX_RETENTION": "24h", "INBOX_PRUNE_INTERVAL": "0s", "INBOX_PRUNE_BATCH": "0"})
 	LoadCommon(bad, "svc", ":1")
 	err := bad.Err()
 	if err == nil {
 		t.Fatal("expected errors")
 	}
-	for _, want := range []string{"DATABASE_URL is required", "CONSUMER_MAX_ATTEMPTS", "OUTBOX_POLL_INTERVAL", "LOG_LEVEL", "OUTBOX_BATCH_SIZE", "OUTBOX_MAX_IN_FLIGHT", "CONSUMER_WORKERS", "DB_MAX_CONNS"} {
+	for _, want := range []string{"DATABASE_URL is required", "CONSUMER_MAX_ATTEMPTS", "OUTBOX_POLL_INTERVAL", "LOG_LEVEL", "OUTBOX_BATCH_SIZE", "OUTBOX_MAX_IN_FLIGHT", "CONSUMER_WORKERS", "DB_MAX_CONNS", "INBOX_RETENTION must be 0 (keep forever) or at least the pipeline stream's max age (168h0m0s)", "INBOX_PRUNE_INTERVAL", "INBOX_PRUNE_BATCH"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q missing %q", err, want)
 		}
@@ -81,5 +82,28 @@ func TestTracingSettings(t *testing.T) {
 	LoadCommon(bad, "svc", ":1")
 	if bad.Err() == nil || !strings.Contains(bad.Err().Error(), "OTEL_TRACES_SAMPLER_ARG") {
 		t.Fatalf("want sampler error, got %v", bad.Err())
+	}
+}
+
+func TestInboxRetentionBounds(t *testing.T) {
+	for _, tc := range []struct {
+		val string
+		ok  bool
+		get time.Duration
+	}{
+		{"0s", true, 0},                     // keep forever
+		{"168h", true, 7 * 24 * time.Hour},  // exactly the stream's max age
+		{"720h", true, 30 * 24 * time.Hour}, // longer is always safe
+		{"167h59m", false, 0},               // a redelivery could outlive the record
+		{"-1h", false, 0},
+	} {
+		e := FromMap(map[string]string{"DATABASE_URL": "postgres://x", "INBOX_RETENTION": tc.val})
+		c := LoadCommon(e, "svc", ":1")
+		if got := e.Err() == nil; got != tc.ok {
+			t.Errorf("INBOX_RETENTION=%s: ok=%v err=%v", tc.val, got, e.Err())
+		}
+		if tc.ok && c.InboxRetention != tc.get {
+			t.Errorf("INBOX_RETENTION=%s parsed as %v", tc.val, c.InboxRetention)
+		}
 	}
 }

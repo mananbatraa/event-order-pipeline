@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 )
 
 // Env reads environment variables, collecting parse errors so a service can
@@ -138,11 +140,21 @@ type Common struct {
 	// once; 1 publishes one message per broker round trip.
 	OutboxMaxInFlight int
 
+	// InboxRetention is how long processed-message records are kept; 0
+	// keeps them forever. Must be at least the pipeline stream's max age.
+	InboxRetention     time.Duration
+	InboxPruneInterval time.Duration
+	InboxPruneBatch    int
+
 	// OTLPEndpoint is where traces are exported (OTLP/HTTP); empty disables
 	// export but keeps trace-context propagation.
 	OTLPEndpoint     string
 	TraceSampleRatio float64
 }
+
+// DefaultInboxRetention keeps processed-message records for twice the
+// pipeline stream's max age.
+const DefaultInboxRetention = 2 * messaging.PipelineMaxAge
 
 // LoadCommon reads the shared settings.
 func LoadCommon(e *Env, service, defaultAddr string) Common {
@@ -161,6 +173,9 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 		OutboxPollInterval:  e.Duration("OUTBOX_POLL_INTERVAL", time.Second),
 		OutboxRetention:     e.Duration("OUTBOX_RETENTION", 24*time.Hour),
 		OutboxMaxInFlight:   e.Int("OUTBOX_MAX_IN_FLIGHT", 64),
+		InboxRetention:      e.Duration("INBOX_RETENTION", DefaultInboxRetention),
+		InboxPruneInterval:  e.Duration("INBOX_PRUNE_INTERVAL", 5*time.Minute),
+		InboxPruneBatch:     e.Int("INBOX_PRUNE_BATCH", 1000),
 		OTLPEndpoint: e.String("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
 			e.String("OTEL_EXPORTER_OTLP_ENDPOINT", "")),
 		TraceSampleRatio: e.Float("OTEL_TRACES_SAMPLER_ARG", 1),
@@ -185,6 +200,17 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 	}
 	if c.OutboxMaxInFlight < 1 {
 		e.errs = append(e.errs, "OUTBOX_MAX_IN_FLIGHT must be at least 1")
+	}
+	// A shorter inbox retention would forget a message the stream can still
+	// redeliver, and the redelivery would be processed twice.
+	if c.InboxRetention != 0 && c.InboxRetention < messaging.PipelineMaxAge {
+		e.errs = append(e.errs, fmt.Sprintf("INBOX_RETENTION must be 0 (keep forever) or at least the pipeline stream's max age (%s)", messaging.PipelineMaxAge))
+	}
+	if c.InboxPruneInterval <= 0 {
+		e.errs = append(e.errs, "INBOX_PRUNE_INTERVAL must be positive")
+	}
+	if c.InboxPruneBatch < 1 {
+		e.errs = append(e.errs, "INBOX_PRUNE_BATCH must be at least 1")
 	}
 	return c
 }
