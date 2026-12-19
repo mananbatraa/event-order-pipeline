@@ -24,6 +24,8 @@ func TestHooks(t *testing.T) {
 	m.ConsumerHook("payment")("cmd.payment.charge", consumer.Acked, 20*time.Millisecond)
 	m.ConsumerHook("payment")("cmd.payment.charge", consumer.Retried, time.Millisecond)
 	m.RelayHook("orders")(3)
+	m.PrunerHook("inventory")(1000)
+	m.PrunerHook("inventory")(250)
 	m.Placed()
 	m.Transition(saga.Pending, saga.Reserved, "evt.inventory.reserved")
 	m.Finished(saga.Completed, 1500*time.Millisecond)
@@ -33,11 +35,12 @@ func TestHooks(t *testing.T) {
 		"acked":       testutil.ToFloat64(m.ConsumerMessages.WithLabelValues("payment", "cmd.payment.charge", "acked")),
 		"retried":     testutil.ToFloat64(m.ConsumerMessages.WithLabelValues("payment", "cmd.payment.charge", "retried")),
 		"published":   testutil.ToFloat64(m.OutboxPublished.WithLabelValues("orders")),
+		"pruned":      testutil.ToFloat64(m.InboxPruned.WithLabelValues("inventory")),
 		"placed":      testutil.ToFloat64(m.OrdersPlaced),
 		"transitions": testutil.ToFloat64(m.SagaTransitions.WithLabelValues("PENDING", "RESERVED", "evt.inventory.reserved")),
 		"timeouts":    testutil.ToFloat64(m.SagaTimeouts.WithLabelValues("PAID")),
 	}
-	want := map[string]float64{"acked": 1, "retried": 1, "published": 3, "placed": 1, "transitions": 1, "timeouts": 1}
+	want := map[string]float64{"acked": 1, "retried": 1, "published": 3, "pruned": 1250, "placed": 1, "transitions": 1, "timeouts": 1}
 	for k, v := range want {
 		if checks[k] != v {
 			t.Errorf("%s = %v, want %v", k, checks[k], v)
@@ -103,7 +106,12 @@ func TestDBCollector(t *testing.T) {
 		VALUES (1, 'payment', 'cmd.payment.charge', '\x7b7d', 'boom', 5)`); err != nil {
 		t.Fatal(err)
 	}
-	c := &metrics.DBCollector{Pool: pool, OutboxSchemas: []string{"orders", "inventory", "bad schema!"}, Orders: true, DeadLetters: true}
+	if _, err := pool.Exec(ctx, `INSERT INTO payments.inbox (consumer, message_id, message_type, processed_at) VALUES
+		('payment', $1, 'cmd.payment.charge', now() - interval '2 days'), ('payment', $2, 'cmd.payment.charge', now())`, uuid.New(), uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	c := &metrics.DBCollector{Pool: pool, OutboxSchemas: []string{"orders", "inventory", "bad schema!"},
+		InboxSchemas: []string{"payments", "shipping", "bad schema!"}, Orders: true, DeadLetters: true}
 	want := `
 # HELP eop_dead_letters Recorded dead letters by status (pending, replayed, discarded).
 # TYPE eop_dead_letters gauge
@@ -150,6 +158,17 @@ eop_db_scrape_error 0
 	if !strings.Contains(string(ages), `eop_outbox_oldest_pending_seconds{schema="inventory"} 0`) ||
 		!strings.Contains(string(ages), `eop_outbox_oldest_pending_seconds{schema="orders"} 3`) {
 		t.Fatalf("lag gauge:\n%s", ages)
+	}
+
+	// The inbox gauge reports the oldest processed-message row's age (0 when empty).
+	inboxAges, err := testutil.CollectAndFormat(c, expfmt.TypeTextPlain, "eop_inbox_oldest_seconds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(inboxAges), `eop_inbox_oldest_seconds{schema="shipping"} 0`) ||
+		!strings.Contains(string(inboxAges), `eop_inbox_oldest_seconds{schema="payments"} 172800`) ||
+		strings.Contains(string(inboxAges), "bad schema") {
+		t.Fatalf("inbox age gauge:\n%s", inboxAges)
 	}
 
 	pool.Close() // a broken database is reported, not panicked on

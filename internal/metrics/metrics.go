@@ -28,6 +28,7 @@ type Metrics struct {
 	ConsumerMessages *prometheus.CounterVec   // consumer, subject, outcome
 	ConsumerDuration *prometheus.HistogramVec // consumer, outcome
 	OutboxPublished  *prometheus.CounterVec   // schema
+	InboxPruned      *prometheus.CounterVec   // schema
 	OrdersPlaced     prometheus.Counter
 	SagaTransitions  *prometheus.CounterVec   // from, to, event
 	SagaTimeouts     *prometheus.CounterVec   // status
@@ -54,6 +55,10 @@ func New() *Metrics {
 		OutboxPublished: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: Namespace, Name: "outbox_published_total",
 			Help: "Outbox rows published to the broker.",
+		}, []string{"schema"}),
+		InboxPruned: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: Namespace, Name: "inbox_pruned_total",
+			Help: "Inbox rows deleted by the retention pruner.",
 		}, []string{"schema"}),
 		OrdersPlaced: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: Namespace, Name: "orders_placed_total",
@@ -89,7 +94,7 @@ func New() *Metrics {
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		m.ConsumerMessages, m.ConsumerDuration, m.OutboxPublished, m.OrdersPlaced,
+		m.ConsumerMessages, m.ConsumerDuration, m.OutboxPublished, m.InboxPruned, m.OrdersPlaced,
 		m.SagaTransitions, m.SagaTimeouts, m.CancelRequests, m.OrderDuration, m.HTTPRequests, m.HTTPDuration,
 	)
 	return m
@@ -112,6 +117,12 @@ func (m *Metrics) ConsumerHook(name string) func(subject string, o consumer.Outc
 func (m *Metrics) RelayHook(schema string) func(n int) {
 	c := m.OutboxPublished.WithLabelValues(schema)
 	return func(n int) { c.Add(float64(n)) }
+}
+
+// PrunerHook returns an inbox.Pruner OnPruned callback for schema.
+func (m *Metrics) PrunerHook(schema string) func(n int64) {
+	c := m.InboxPruned.WithLabelValues(schema)
+	return func(n int64) { c.Add(float64(n)) }
 }
 
 // Transition records a saga transition.

@@ -34,8 +34,9 @@ func run(ctx context.Context) error {
 
 	log.Info("shipping-service starting", "http", cfg.HTTPAddr, "unserviceable", unserviceable)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{shipping.Schema}})),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{shipping.Schema}, InboxSchemas: []string{shipping.Schema}})),
 		deps.Relay(shipping.Schema),
+		deps.InboxPruner(shipping.Schema),
 		deps.Consumer(shipping.Consumer, shipping.Subjects, svc.Handle),
 	)
 }

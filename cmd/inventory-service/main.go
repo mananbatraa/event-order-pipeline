@@ -40,8 +40,9 @@ func run(ctx context.Context) error {
 
 	log.Info("inventory-service starting", "http", cfg.HTTPAddr)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{inventory.Schema}})),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{inventory.Schema}, InboxSchemas: []string{inventory.Schema}})),
 		deps.Relay(inventory.Schema),
+		deps.InboxPruner(inventory.Schema),
 		deps.Consumer(inventory.Consumer, inventory.Subjects, svc.Handle),
 	)
 }

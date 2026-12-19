@@ -75,3 +75,13 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.service }} cannot read database-backed metrics"
+
+      # The inbox pruner keeps processed-message rows for INBOX_RETENTION
+      # (default 14d) and runs every 5 minutes, so the oldest row should never
+      # be much older than that. Adjust the threshold if you change the default.
+      - alert: EOPInboxRetentionStalled
+        expr: max by (schema) (eop_inbox_oldest_seconds) > 15 * 86400
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.schema }} inbox holds a {{ $value | humanizeDuration }} old row; the inbox pruner is not running or not keeping up"

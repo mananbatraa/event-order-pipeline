@@ -16,6 +16,8 @@ var (
 		"Outbox rows not yet published.", []string{"schema"}, nil)
 	outboxAgeDesc = prometheus.NewDesc(Namespace+"_outbox_oldest_pending_seconds",
 		"Age of the oldest unpublished outbox row (0 when the outbox is drained): the relay's lag.", []string{"schema"}, nil)
+	inboxAgeDesc = prometheus.NewDesc(Namespace+"_inbox_oldest_seconds",
+		"Age of the oldest inbox (processed-message) row, 0 when empty. With retention on it should stay near INBOX_RETENTION; steady growth past it means the pruner is not running.", []string{"schema"}, nil)
 	ordersDesc = prometheus.NewDesc(Namespace+"_orders",
 		"Orders by saga status.", []string{"status"}, nil)
 	overdueDesc = prometheus.NewDesc(Namespace+"_orders_overdue",
@@ -32,6 +34,7 @@ var (
 type DBCollector struct {
 	Pool          *pgxpool.Pool
 	OutboxSchemas []string // outbox tables to report
+	InboxSchemas  []string // inbox tables to report
 	Orders        bool     // report orders by status (order service)
 	DeadLetters   bool     // report dead letters (dashboard)
 	Timeout       time.Duration
@@ -42,6 +45,7 @@ type DBCollector struct {
 func (c *DBCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- outboxPendingDesc
 	ch <- outboxAgeDesc
+	ch <- inboxAgeDesc
 	ch <- ordersDesc
 	ch <- overdueDesc
 	ch <- oldestInflightDesc
@@ -78,6 +82,20 @@ func (c *DBCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 		ch <- prometheus.MustNewConstMetric(outboxPendingDesc, prometheus.GaugeValue, float64(pending), schema)
 		ch <- prometheus.MustNewConstMetric(outboxAgeDesc, prometheus.GaugeValue, age, schema)
+	}
+	for _, schema := range c.InboxSchemas {
+		if !db.ValidSchema(schema) {
+			continue
+		}
+		var age float64
+		// min() over the processed_at index is one index probe, not a scan.
+		err := c.Pool.QueryRow(ctx, "SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(processed_at)), 0)::float8 FROM "+
+			db.Table(schema, "inbox")).Scan(&age)
+		if err != nil {
+			fail("inbox "+schema, err)
+			continue
+		}
+		ch <- prometheus.MustNewConstMetric(inboxAgeDesc, prometheus.GaugeValue, age, schema)
 	}
 	if c.Orders {
 		c.collectGroups(ctx, ch, ordersDesc, "SELECT status, count(*) FROM orders.orders GROUP BY status",
