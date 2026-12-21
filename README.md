@@ -155,6 +155,7 @@ stock, money or shipment, and only completed orders refuse one.
 | relay crash after publish, before marking | `Nats-Msg-Id` = envelope id, 10 min dedup window | broker drops the re-publish |
 | JetStream → consumer | durable pull consumer, explicit ack | at-least-once |
 | consumer side effects | `(consumer, message_id)` inbox row in the same transaction as the effects | effectively once |
+| inbox retention | rows older than `INBOX_RETENTION` (14d, never less than the stream's 7d max age) pruned in batches; rows with a pending dead letter kept | a message the stream can still redeliver is always remembered |
 | external calls (gateway, carrier) | idempotency key = order id | a retried call returns the first result |
 
 ## Quick start
@@ -244,6 +245,8 @@ All services read environment variables:
 | `HANDLER_TIMEOUT` | `10s` | per-message handler deadline |
 | `OUTBOX_BATCH_SIZE` / `OUTBOX_POLL_INTERVAL` | `100` / `1s` | relay batch size; fallback poll when no NOTIFY arrives |
 | `OUTBOX_RETENTION` | `24h` | how long published outbox rows are kept |
+| `INBOX_RETENTION` | `336h` (14d) | how long processed-message (inbox) rows are kept; `0` keeps them forever; anything else must be at least the pipeline stream's max age (`168h`), or startup fails |
+| `INBOX_PRUNE_INTERVAL` / `INBOX_PRUNE_BATCH` | `5m` / `1000` | how often the inbox pruner runs; rows deleted per transaction |
 | `OUTBOX_MAX_IN_FLIGHT` | `64` | relay publishes awaiting their JetStream ack at once; `1` = one message per round trip, strict order across failures |
 | `CONSUMER_WORKERS` | `8` | concurrent handlers per consumer, sharded by order id |
 | `DB_MAX_CONNS` | `20` | Postgres pool size per service |
@@ -274,6 +277,7 @@ in Postgres is read at scrape time, so it survives restarts and is correct with 
 | `eop_consumer_handle_seconds{consumer,outcome}` | histogram | time per delivery |
 | `eop_outbox_published_total{schema}` | counter | rows relayed to JetStream |
 | `eop_outbox_pending{schema}`, `eop_outbox_oldest_pending_seconds{schema}` | gauge (scrape-time) | relay backlog and lag |
+| `eop_inbox_pruned_total{schema}`, `eop_inbox_oldest_seconds{schema}` | counter, gauge (scrape-time) | inbox rows deleted by retention; age of the oldest one left (levels off at `INBOX_RETENTION`) |
 | `eop_orders_placed_total`, `eop_orders{status}` | counter, gauge | orders accepted; orders per saga state |
 | `eop_saga_transitions_total{from,to,event}` | counter | every committed transition |
 | `eop_order_cancel_requests_total{result}` | counter | customer cancels: `accepted`, `already_cancelling`, `refused` |
@@ -283,9 +287,9 @@ in Postgres is read at scrape time, so it survives restarts and is correct with 
 | `eop_dead_letters{status}` | gauge (scrape-time) | DLQ pending / replayed / discarded |
 | `eop_http_requests_total{route,code}`, `eop_http_request_seconds{route}` | counter, histogram | by ServeMux pattern, so ids do not explode cardinality |
 
-[`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) has nine alerts (service down, outbox lag over 30s,
+[`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) has ten alerts (service down, outbox lag over 30s,
 pending dead letters, overdue orders, an order in flight for over 10 minutes, saga timeouts, consumer retry ratio over 25%, p99 order latency over 10s,
-metrics database errors). [`alerts_test.yml`](deploy/prometheus/alerts_test.yml) unit-tests each one with
+metrics database errors, an inbox row older than 15 days because the pruner stalled). [`alerts_test.yml`](deploy/prometheus/alerts_test.yml) unit-tests each one with
 `promtool test rules` in CI, and a Go test fails if an alert reads a metric no service exports.
 
 Deadlines finish every order within minutes, even through compensation, so `EOPOrderStuckInFlight` catches what
@@ -350,7 +354,7 @@ dashboard: the `dlq replay` span (with a link to the operator's request) continu
 `make up-observability` provisions Prometheus and Jaeger datasources and the
 [pipeline dashboard](deploy/grafana/dashboards/pipeline.json): throughput and end-to-end latency percentiles,
 the oldest in-flight order, orders by saga state, transitions, timeouts and compensations, consumer outcomes, handler latency and retry ratio,
-outbox throughput, backlog and lag, dead letters, and HTTP rate and latency by route. A Go test checks the dashboard
+outbox throughput, backlog and lag, dead letters, inbox retention (oldest row, rows pruned), and HTTP rate and latency by route. A Go test checks the dashboard
 JSON, its datasource ids, and that every query uses a metric the services export.
 
 ![Grafana dashboard under load](docs/grafana.png)
@@ -412,6 +416,13 @@ CARRIER_FAILURE_RATE=0` to reproduce the numbers above.
 Reproduce: `docker compose up -d --build`, then `CONSUMER_WORKERS=1 docker compose up -d` to compare, and
 `go run ./cmd/loadgen -n 1000 -c 32` (add `-rate 100` for a steady load, `-json` for machine-readable output).
 
+### Inbox pruning
+
+One million inbox rows spread over 28 days, local Postgres 16, `INBOX_RETENTION=336h`, batch 1,000: the pruner
+deleted the 500,001 expired rows in 4.5 s (about 110,000 rows/s, roughly 9 ms per batch transaction), and the
+planner walks the `processed_at` index with an anti-join on the pending-dead-letter index, so a batch never scans
+the table. The scrape-time `eop_inbox_oldest_seconds` query is one index probe (3 ms on the same table).
+
 ### Outbox relay drain rate
 
 How fast the relay empties a backlog (say, after a broker outage), from `BenchmarkRelayDrain`: 2,000 committed
@@ -455,6 +466,15 @@ on high-latency links. Reproduce: `go test -run '^$' -bench RelayDrain -benchtim
   after a crash, replays from the DLQ and duplicate publishes outside the window all reach the handler; the inbox row
   in the handler's own transaction is what makes them harmless. The chaos test publishes every message twice under
   different broker ids to prove it.
+- **Bounded inbox, without giving up idempotency.** Every processed message leaves an inbox row, so without
+  retention the inbox grows by one row per message forever. Deleting a row is only safe once no duplicate of its
+  message can still arrive, so the window is tied to where duplicates come from: JetStream can redeliver a message
+  only while the stream holds it (7 days), so `INBOX_RETENTION` must be at least that and config refuses anything
+  shorter; a relay re-publish lands inside the same bound; and a DLQ replay can come weeks later, so a row whose
+  message still has a pending dead letter for the same consumer is never pruned. The pruner deletes oldest first,
+  1,000 rows per short transaction over a `processed_at` index, under a per-schema transaction advisory lock so
+  replicas take turns instead of contending. Time-partitioned inbox tables (drop a whole day at once) would be
+  cheaper at very high volume, but need partition management for a table that batched deletes keep small anyway.
 - **No transaction held across third-party calls.** The payment and shipping services call the gateway or carrier
   first, with the order id as the provider's idempotency key, and only then open the transaction that records the
   result, writes the reply to the outbox and claims the inbox row.
@@ -493,7 +513,7 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | Inventory | reserve takes stock and replies; a re-sent command (new message id) answers the recorded outcome without taking stock twice; a rejected line rolls back the lines locked before it; release returns stock exactly once; release before reserve leaves a tombstone that refuses the late reserve; invalid quantities and unknown commands are permanent errors; 20 orders racing for the same SKUs in opposite line order never oversell and never deadlock |
 | DLQ store | the recorder is idempotent per DLQ stream sequence and takes ids from the envelope; replay publishes on the original subject with a fresh broker dedup id and resolves the row; a failed publish leaves it pending; replay and discard refuse resolved or missing dead letters; 8 concurrent replays publish once; list filters, limits and counts |
 | Outbox | only committed rows are relayed, in order; stop-and-resume on publish failure; pipelined publishing overlaps round trips, never exceeds its in-flight limit, stores a 500-message backlog in exact commit order in a real JetStream, and on a rejected or unsendable message marks only what the broker acknowledged and retries the failure before the unsent rest; `MaxInFlight=1` stays strict; one span per publish with the broker's verdict; NOTIFY wake-up; crash-after-publish republish de-duplicated by JetStream; only one of two relays active; retention cleanup |
-| Inbox | duplicates skipped; failed handlers leave no record; 8 concurrent duplicates processed once |
+| Inbox | duplicates skipped; failed handlers leave no record; 8 concurrent duplicates processed once. Retention: only rows past the window are pruned, per schema, in batches; a row with a pending dead letter for its consumer is kept (and goes once the dead letter is resolved); a redelivery inside the window is still a duplicate after a prune; four replicas pruning at once delete every row exactly once; a replica yields while another holds the prune lock; `0` disables it; config refuses a window shorter than the stream's max age |
 | Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order |
 | End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds |
 | Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order. A third cancels half the orders at random moments (in every saga state) |

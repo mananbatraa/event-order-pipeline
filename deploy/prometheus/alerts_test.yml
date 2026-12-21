@@ -117,3 +117,20 @@ tests:
         exp_alerts:
           - exp_labels: { severity: warning, service: order-service }
             exp_annotations: { summary: "order-service cannot read database-backed metrics" }
+
+  - interval: 1m
+    input_series:
+      # payments' pruner stopped a day ago: its oldest row keeps ageing.
+      - series: 'eop_inbox_oldest_seconds{service="payment-service", schema="payments"}'
+        values: "1296000+60x130"
+      # inventory's pruner works: the oldest row stays just past 14 days.
+      - series: 'eop_inbox_oldest_seconds{service="inventory-service", schema="inventory"}'
+        values: "1209900x130"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EOPInboxRetentionStalled
+      - eval_time: 2h
+        alertname: EOPInboxRetentionStalled
+        exp_alerts:
+          - exp_labels: { severity: warning, schema: payments }
+            exp_annotations: { summary: "payments inbox holds a 15d 2h 0m 0s old row; the inbox pruner is not running or not keeping up" }

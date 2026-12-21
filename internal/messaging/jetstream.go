@@ -33,9 +33,19 @@ type StreamOptions struct {
 	Storage   jetstream.StorageType
 }
 
+// Pipeline stream limits used by DefaultStreamOptions.
+const (
+	// PipelineMaxAge is how long the pipeline stream keeps a message. It
+	// bounds how late a redelivery can arrive, so inbox retention must be at
+	// least this long (see inbox.Pruner).
+	PipelineMaxAge = 7 * 24 * time.Hour
+	// DedupeWindow is the broker's duplicate-publish window.
+	DedupeWindow = 10 * time.Minute
+)
+
 // DefaultStreamOptions is a single-replica, file-backed setup.
 func DefaultStreamOptions() StreamOptions {
-	return StreamOptions{Replicas: 1, MaxAge: 7 * 24 * time.Hour, DedupeFor: 10 * time.Minute, Storage: jetstream.FileStorage}
+	return StreamOptions{Replicas: 1, MaxAge: PipelineMaxAge, DedupeFor: DedupeWindow, Storage: jetstream.FileStorage}
 }
 
 // EnsureStreams creates or updates the pipeline and dead-letter streams. It is

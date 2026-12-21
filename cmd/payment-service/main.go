@@ -39,8 +39,9 @@ func run(ctx context.Context) error {
 
 	log.Info("payment-service starting", "http", cfg.HTTPAddr, "gateway_failure_rate", failureRate)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{payment.Schema}})),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{payment.Schema}, InboxSchemas: []string{payment.Schema}})),
 		deps.Relay(payment.Schema),
+		deps.InboxPruner(payment.Schema),
 		deps.Consumer(payment.Consumer, payment.Subjects, svc.Handle),
 	)
 }

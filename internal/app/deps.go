@@ -15,6 +15,7 @@ import (
 	"github.com/mananbatraa/event-order-pipeline/internal/config"
 	"github.com/mananbatraa/event-order-pipeline/internal/consumer"
 	"github.com/mananbatraa/event-order-pipeline/internal/db"
+	"github.com/mananbatraa/event-order-pipeline/internal/inbox"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/metrics"
 	"github.com/mananbatraa/event-order-pipeline/internal/outbox"
@@ -110,6 +111,20 @@ func (d *Deps) Relay(schema string) Component {
 		OnPublished:  d.Metrics.RelayHook(schema),
 	}
 	return Component{Name: "outbox relay " + schema, Run: r.Run}
+}
+
+// InboxPruner is the inbox retention component for schema.
+func (d *Deps) InboxPruner(schema string) Component {
+	p := &inbox.Pruner{
+		Pool:      d.Pool,
+		Schema:    schema,
+		Retention: d.Cfg.InboxRetention,
+		Interval:  d.Cfg.InboxPruneInterval,
+		BatchSize: d.Cfg.InboxPruneBatch,
+		Logger:    d.Log,
+		OnPruned:  d.Metrics.PrunerHook(schema),
+	}
+	return Component{Name: "inbox pruner " + schema, Run: p.Run}
 }
 
 // Consumer is a pipeline-stream consumer component.

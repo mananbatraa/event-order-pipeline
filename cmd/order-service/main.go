@@ -44,8 +44,9 @@ func run(ctx context.Context) error {
 
 	log.Info("order-service starting", "http", cfg.HTTPAddr)
 	return app.RunAll(ctx, log,
-		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{orders.Schema}, Orders: true})),
+		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{orders.Schema}, InboxSchemas: []string{orders.Schema}, Orders: true})),
 		deps.Relay(orders.Schema),
+		deps.InboxPruner(orders.Schema),
 		deps.Consumer(orders.SagaConsumer, orders.SagaSubjects, orch.Handle),
 		app.Component{Name: "saga timeout scanner", Run: scanner.Run},
 	)
