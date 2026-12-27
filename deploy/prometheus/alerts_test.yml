@@ -134,3 +134,26 @@ tests:
         exp_alerts:
           - exp_labels: { severity: warning, schema: payments }
             exp_annotations: { summary: "payments inbox holds a 15d 2h 0m 0s old row; the inbox pruner is not running or not keeping up" }
+
+  - interval: 30s
+    input_series:
+      # The gateway is down for 5 minutes; probes move the breaker between
+      # open and half-open, which must not reset the alert. Afterwards it
+      # rests half-open for lack of traffic, which must not keep it firing.
+      - series: 'eop_breaker_state{service="payment-service", dependency="payment-gateway"}'
+        values: "0 0 2 1 2 2 1 2 2 2 1 2 1 1 1"
+      # A carrier blip shorter than the alert's patience.
+      - series: 'eop_breaker_state{service="shipping-service", dependency="carrier"}'
+        values: "0 0 2 0 0 0 0 0 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 150s
+        alertname: EOPDependencyDown
+      - eval_time: 4m
+        alertname: EOPDependencyDown
+        exp_alerts:
+          - exp_labels: { severity: critical, dependency: payment-gateway }
+            exp_annotations:
+              summary: "The payment-gateway is failing; its messages are on hold"
+              runbook: "Check the provider's status. Held messages resume by themselves once a probe succeeds."
+      - eval_time: 7m
+        alertname: EOPDependencyDown

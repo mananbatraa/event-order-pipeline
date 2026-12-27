@@ -43,6 +43,6 @@ func run(ctx context.Context) error {
 		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{inventory.Schema}, InboxSchemas: []string{inventory.Schema}})),
 		deps.Relay(inventory.Schema),
 		deps.InboxPruner(inventory.Schema),
-		deps.Consumer(inventory.Consumer, inventory.Subjects, svc.Handle),
+		deps.Consumer(inventory.Consumer, inventory.Subjects, svc.Handle, nil),
 	)
 }

@@ -32,16 +32,17 @@ func run(ctx context.Context) error {
 	defer deps.Close()
 
 	gw := payment.NewFakeGateway(failureRate, latency, limit)
-	svc := &payment.Service{Pool: deps.Pool, Gateway: gw, Logger: log}
+	brk := deps.Breaker("payment-gateway", payment.IsOutage)
+	svc := &payment.Service{Pool: deps.Pool, Gateway: payment.GuardedGateway{Gateway: gw, Breaker: brk}, Logger: log}
 	mux := http.NewServeMux()
 	app.HealthHandlers(mux, deps.Checks()...)
-	payment.AdminAPI{Gateway: gw}.Register(mux)
+	payment.AdminAPI{Gateway: gw, Breaker: brk}.Register(mux)
 
 	log.Info("payment-service starting", "http", cfg.HTTPAddr, "gateway_failure_rate", failureRate)
 	return app.RunAll(ctx, log,
 		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{payment.Schema}, InboxSchemas: []string{payment.Schema}})),
 		deps.Relay(payment.Schema),
 		deps.InboxPruner(payment.Schema),
-		deps.Consumer(payment.Consumer, payment.Subjects, svc.Handle),
+		deps.Consumer(payment.Consumer, payment.Subjects, svc.Handle, brk),
 	)
 }

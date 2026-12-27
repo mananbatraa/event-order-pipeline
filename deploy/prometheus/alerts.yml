@@ -61,6 +61,18 @@ groups:
         annotations:
           summary: "{{ $labels.consumer }} retries {{ $value | humanizePercentage }} of deliveries"
 
+      - alert: EOPDependencyDown
+        # The breaker of a third party keeps opening. Messages wait meanwhile,
+        # so nothing is lost, but orders behind it reach their saga deadline
+        # and are cancelled if this lasts. Looks back a minute because probes
+        # briefly move it to half-open (1), where it also rests when idle.
+        expr: max by (dependency) (max_over_time(eop_breaker_state[1m])) == 2
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "The {{ $labels.dependency }} is failing; its messages are on hold"
+          runbook: "Check the provider's status. Held messages resume by themselves once a probe succeeds."
+
       - alert: EOPOrderLatencyHigh
         expr: |
           histogram_quantile(0.99, sum by (le) (rate(eop_order_duration_seconds_bucket{outcome="COMPLETED"}[5m]))) > 10

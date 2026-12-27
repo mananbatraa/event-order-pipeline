@@ -28,7 +28,9 @@ func run(ctx context.Context) error {
 	}
 	defer deps.Close()
 
-	svc := &shipping.Service{Pool: deps.Pool, Carrier: shipping.NewFakeCarrier(failureRate, unserviceable), Logger: log}
+	brk := deps.Breaker("carrier", shipping.IsOutage)
+	carrier := shipping.GuardedCarrier{Carrier: shipping.NewFakeCarrier(failureRate, unserviceable), Breaker: brk}
+	svc := &shipping.Service{Pool: deps.Pool, Carrier: carrier, Logger: log}
 	mux := http.NewServeMux()
 	app.HealthHandlers(mux, deps.Checks()...)
 
@@ -37,6 +39,6 @@ func run(ctx context.Context) error {
 		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{shipping.Schema}, InboxSchemas: []string{shipping.Schema}})),
 		deps.Relay(shipping.Schema),
 		deps.InboxPruner(shipping.Schema),
-		deps.Consumer(shipping.Consumer, shipping.Subjects, svc.Handle),
+		deps.Consumer(shipping.Consumer, shipping.Subjects, svc.Handle, brk),
 	)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/mananbatraa/event-order-pipeline/internal/breaker"
 	"github.com/mananbatraa/event-order-pipeline/internal/config"
 	"github.com/mananbatraa/event-order-pipeline/internal/consumer"
 	"github.com/mananbatraa/event-order-pipeline/internal/db"
@@ -127,8 +128,31 @@ func (d *Deps) InboxPruner(schema string) Component {
 	return Component{Name: "inbox pruner " + schema, Run: p.Run}
 }
 
-// Consumer is a pipeline-stream consumer component.
-func (d *Deps) Consumer(name string, filters []string, h consumer.Handler) Component {
+// Breaker guards calls to a third party (dependency names it in metrics and
+// logs). isFailure tells outages from business answers. It returns nil, an
+// always-closed breaker, when breakers are disabled.
+func (d *Deps) Breaker(dependency string, isFailure func(error) bool) *breaker.Breaker {
+	if d.Cfg.BreakerFailureRatio == 0 {
+		return nil
+	}
+	record := d.Metrics.BreakerHook(dependency)
+	return breaker.New(breaker.Config{
+		Window:       d.Cfg.BreakerWindow,
+		MinCalls:     d.Cfg.BreakerMinCalls,
+		FailureRatio: d.Cfg.BreakerFailureRatio,
+		OpenMin:      d.Cfg.BreakerOpenMin,
+		OpenMax:      d.Cfg.BreakerOpenMax,
+		IsFailure:    isFailure,
+		OnChange: func(from, to breaker.State) {
+			record(from, to)
+			d.Log.Warn("circuit breaker", "dependency", dependency, "from", from.String(), "to", to.String())
+		},
+	})
+}
+
+// Consumer is a pipeline-stream consumer component. b guards the third party
+// the handler calls; nil if it calls none.
+func (d *Deps) Consumer(name string, filters []string, h consumer.Handler, b *breaker.Breaker) Component {
 	r := &consumer.Runner{
 		JS:             d.JS,
 		Stream:         messaging.PipelineStream,
@@ -139,6 +163,7 @@ func (d *Deps) Consumer(name string, filters []string, h consumer.Handler) Compo
 		Backoff:        consumer.Backoff{Base: d.Cfg.ConsumerBackoffBase, Max: d.Cfg.ConsumerBackoffMax},
 		HandlerTimeout: d.Cfg.HandlerTimeout,
 		Workers:        d.Cfg.ConsumerWorkers,
+		Breaker:        b,
 		Logger:         d.Log,
 		OnOutcome:      d.Metrics.ConsumerHook(name),
 	}

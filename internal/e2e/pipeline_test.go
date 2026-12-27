@@ -253,6 +253,25 @@ func TestChaos(t *testing.T) {
 		t.Skip("chaos test is slow")
 	}
 	p := start(t, options{gatewayFailureRate: 0.3, carrierFailureRate: 0.3, maxAttempts: 30, duplicateEvery: true})
+	checkChaos(t, p)
+}
+
+// The same chaos with breakers that open and probe all the time (a 30%
+// failure rate is well above their 25% threshold here): holding messages
+// must not break an invariant either.
+func TestChaosWithBreakers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("chaos test is slow")
+	}
+	p := start(t, options{gatewayFailureRate: 0.3, carrierFailureRate: 0.3, maxAttempts: 30, duplicateEvery: true, breakers: true, breakerRatio: 0.25})
+	checkChaos(t, p)
+	if v := promtest.ToFloat64(p.metrics.BreakerChanges.WithLabelValues("payment-gateway", "open")); v == 0 {
+		t.Error("the gateway breaker never opened; the test is not exercising it")
+	}
+}
+
+func checkChaos(t *testing.T, p *pipeline) {
+	t.Helper()
 	const n = 60
 	p.placeRandom(n, 7)
 	p.checkInvariants(n)

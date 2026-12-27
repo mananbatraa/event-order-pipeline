@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/mananbatraa/event-order-pipeline/internal/app"
+	"github.com/mananbatraa/event-order-pipeline/internal/breaker"
 	"github.com/mananbatraa/event-order-pipeline/internal/consumer"
 	"github.com/mananbatraa/event-order-pipeline/internal/dlq"
 	"github.com/mananbatraa/event-order-pipeline/internal/inventory"
@@ -44,7 +45,10 @@ type options struct {
 	// (chosen by order id) fail transiently this many times before it is
 	// handled, so those orders' steps take far longer than the others'.
 	slowOrders int
-	workers    int // consumer workers per service (default 4)
+	breakers   bool // guard the gateway and the carrier with circuit breakers
+	// breakerRatio is the failure ratio that opens them (default 0.5).
+	breakerRatio float64
+	workers      int // consumer workers per service (default 4)
 }
 
 // faults makes handlers fail transiently for chosen message types, so a
@@ -146,10 +150,18 @@ func start(t *testing.T, o options) *pipeline {
 	}
 	p.dlq = &dlq.Store{Pool: pool, Publisher: messaging.Publisher{JS: ns.JS}}
 
-	runner := func(name string, filters []string, h consumer.Handler) func(context.Context) error {
+	var gatewayBreaker, carrierBreaker *breaker.Breaker
+	if o.breakers {
+		cfg := breaker.Config{FailureRatio: o.breakerRatio, OpenMin: 50 * time.Millisecond, OpenMax: 200 * time.Millisecond}
+		cfg.IsFailure, cfg.OnChange = payment.IsOutage, m.BreakerHook("payment-gateway")
+		gatewayBreaker = breaker.New(cfg)
+		cfg.IsFailure, cfg.OnChange = shipping.IsOutage, m.BreakerHook("carrier")
+		carrierBreaker = breaker.New(cfg)
+	}
+	runner := func(name string, filters []string, h consumer.Handler, b *breaker.Breaker) func(context.Context) error {
 		r := &consumer.Runner{
 			JS: ns.JS, Name: name, FilterSubjects: filters, Handler: p.faults.wrap(h), MaxAttempts: o.maxAttempts,
-			Backoff: consumer.Backoff{Base: 5 * time.Millisecond, Max: 50 * time.Millisecond}, HandlerTimeout: 5 * time.Second, Logger: log, Workers: o.workers,
+			Backoff: consumer.Backoff{Base: 5 * time.Millisecond, Max: 50 * time.Millisecond}, HandlerTimeout: 5 * time.Second, Logger: log, Workers: o.workers, Breaker: b,
 			OnOutcome: m.ConsumerHook(name),
 		}
 		return r.Run
@@ -165,16 +177,16 @@ func start(t *testing.T, o options) *pipeline {
 	}
 	scanner := &orders.TimeoutScanner{Pool: pool, Deadlines: o.deadlines, Interval: scanInterval, Logger: log, Hooks: hooks}
 	inv := &inventory.Service{Pool: pool, Logger: log}
-	pay := &payment.Service{Pool: pool, Gateway: p.gateway, Logger: log}
-	ship := &shipping.Service{Pool: pool, Carrier: p.carrier, Logger: log}
+	pay := &payment.Service{Pool: pool, Gateway: payment.GuardedGateway{Gateway: p.gateway, Breaker: gatewayBreaker}, Logger: log}
+	ship := &shipping.Service{Pool: pool, Carrier: shipping.GuardedCarrier{Carrier: p.carrier, Breaker: carrierBreaker}, Logger: log}
 	rec := &dlq.Recorder{Pool: pool, JS: ns.JS, Logger: log}
 
 	comps := []func(context.Context) error{
 		relay(orders.Schema), relay(inventory.Schema), relay(payment.Schema), relay(shipping.Schema),
-		runner(orders.SagaConsumer, orders.SagaSubjects, orch.Handle),
-		runner(inventory.Consumer, inventory.Subjects, inv.Handle),
-		runner(payment.Consumer, payment.Subjects, pay.Handle),
-		runner(shipping.Consumer, shipping.Subjects, ship.Handle),
+		runner(orders.SagaConsumer, orders.SagaSubjects, orch.Handle, nil),
+		runner(inventory.Consumer, inventory.Subjects, inv.Handle, nil),
+		runner(payment.Consumer, payment.Subjects, pay.Handle, gatewayBreaker),
+		runner(shipping.Consumer, shipping.Subjects, ship.Handle, carrierBreaker),
 		rec.Run, scanner.Run,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
