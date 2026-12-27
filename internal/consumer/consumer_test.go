@@ -33,16 +33,21 @@ func newHarness(t *testing.T, maxAttempts int, h consumer.Handler) *harness {
 
 func newHarnessWorkers(t *testing.T, maxAttempts, workers int, h consumer.Handler) *harness {
 	t.Helper()
+	return newHarnessRunner(t, &consumer.Runner{Handler: h, MaxAttempts: maxAttempts, Workers: workers})
+}
+
+// newHarnessRunner starts r, filling in what every test shares.
+func newHarnessRunner(t *testing.T, r *consumer.Runner) *harness {
+	t.Helper()
 	ns := testutil.StartNATS(t)
 	hs := &harness{t: t, ns: ns, pub: messaging.Publisher{JS: ns.JS}}
-	r := &consumer.Runner{
-		JS: ns.JS, Name: "test", FilterSubjects: []string{"cmd.test.>"}, Handler: h, MaxAttempts: maxAttempts,
-		Backoff: consumer.Backoff{Base: 10 * time.Millisecond, Max: 40 * time.Millisecond}, HandlerTimeout: time.Second, Workers: workers,
-		OnOutcome: func(_ string, o consumer.Outcome, _ time.Duration) {
-			hs.mu.Lock()
-			hs.out = append(hs.out, o)
-			hs.mu.Unlock()
-		},
+	r.JS, r.Name, r.FilterSubjects = ns.JS, "test", []string{"cmd.test.>"}
+	r.Backoff = consumer.Backoff{Base: 10 * time.Millisecond, Max: 40 * time.Millisecond}
+	r.HandlerTimeout = time.Second
+	r.OnOutcome = func(_ string, o consumer.Outcome, _ time.Duration) {
+		hs.mu.Lock()
+		hs.out = append(hs.out, o)
+		hs.mu.Unlock()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

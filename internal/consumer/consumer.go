@@ -22,6 +22,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/mananbatraa/event-order-pipeline/internal/breaker"
 	"github.com/mananbatraa/event-order-pipeline/internal/messaging"
 	"github.com/mananbatraa/event-order-pipeline/internal/tracing"
 )
@@ -59,6 +60,9 @@ const (
 	Acked        Outcome = "acked"
 	Retried      Outcome = "retried"
 	DeadLettered Outcome = "dead_lettered"
+	// Held: the dependency behind Breaker is down, so the message stays
+	// with the runner and the delivery does not count as an attempt.
+	Held Outcome = "held"
 )
 
 // Runner consumes one durable consumer.
@@ -79,6 +83,12 @@ type Runner struct {
 	// Default 1 (strictly sequential).
 	Workers int
 	Logger  *slog.Logger
+
+	// Breaker, if set, guards the third party the handler calls (through
+	// Breaker.Do). While it is open the runner holds its messages instead
+	// of failing them, so an outage does not use up their attempts and
+	// flood the DLQ.
+	Breaker *breaker.Breaker
 
 	// OnOutcome, if set, is called after each delivery is settled, with the
 	// time spent on it.
@@ -135,37 +145,24 @@ func (r *Runner) Run(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, iter.Stop)
 	defer stop()
 	log.Info("consumer started", "filters", r.FilterSubjects, "workers", r.Workers)
-	if r.Workers == 1 {
-		for {
-			msg, err := iter.Next()
-			if err != nil {
-				if errors.Is(err, jetstream.ErrMsgIteratorClosed) || ctx.Err() != nil {
-					return nil
-				}
-				log.Warn("next message", "err", err)
-				continue
-			}
-			r.handle(ctx, log, msg)
-		}
-	}
 
-	// Sharded workers: a small buffer per shard keeps the dispatcher from
-	// blocking on one slow order while others wait.
-	shards := make([]chan jetstream.Msg, r.Workers)
-	var wg sync.WaitGroup
+	shards := make([]*queue, r.Workers)
 	for i := range shards {
-		shards[i] = make(chan jetstream.Msg, 16)
-		wg.Go(func() {
-			for msg := range shards[i] {
-				r.handle(ctx, log, msg)
-			}
-		})
+		shards[i] = newQueue()
 	}
+	var wg sync.WaitGroup
+	for _, q := range shards {
+		wg.Go(func() { r.work(ctx, log, q) })
+	}
+	wg.Go(func() { r.keepAlive(ctx, shards) })
 	defer func() {
-		for _, ch := range shards {
-			close(ch)
-		}
 		wg.Wait()
+		// Let whatever is still waiting be redelivered promptly elsewhere.
+		for _, q := range shards {
+			for _, d := range q.waiting() {
+				_ = d.msg.Nak()
+			}
+		}
 	}()
 	for {
 		msg, err := iter.Next()
@@ -176,11 +173,48 @@ func (r *Runner) Run(ctx context.Context) error {
 			log.Warn("next message", "err", err)
 			continue
 		}
+		// Never blocks: the server stops delivering at MaxAckPending.
+		shards[Shard(msg.Data(), r.Workers)].push(delivery{msg: msg, received: time.Now()})
+	}
+}
+
+// work handles one shard's messages in order until ctx ends. The message
+// stays at the head of the queue while the breaker holds it back, where
+// keepAlive renews its ack deadline.
+func (r *Runner) work(ctx context.Context, log *slog.Logger, q *queue) {
+	for q.wait(ctx) {
+		permit, err := r.Breaker.Acquire(ctx)
+		if err != nil {
+			return
+		}
+		d := q.pop()
+		if r.handle(ctx, log, d, permit) == Held {
+			// To the back, so that a message which can never succeed does
+			// not spend every probe while healthy ones wait behind it.
+			q.push(d)
+		}
+		permit.Release()
+	}
+}
+
+// keepAlive renews the ack deadline of messages waiting in the runner.
+// Without it, a message queued behind slow ones (or held by the breaker) for
+// longer than AckWait would be redelivered, and each redelivery counts as an
+// attempt although it was never tried.
+func (r *Runner) keepAlive(ctx context.Context, shards []*queue) {
+	tick := time.NewTicker(r.AckWait / 3)
+	defer tick.Stop()
+	for {
 		select {
-		case shards[Shard(msg.Data(), r.Workers)] <- msg:
 		case <-ctx.Done():
-			_ = msg.Nak()
-			return nil
+			return
+		case <-tick.C:
+			for _, q := range shards {
+				for _, d := range q.waiting() {
+					// Fails if it was settled meanwhile: nothing to renew.
+					_ = d.msg.InProgress()
+				}
+			}
 		}
 	}
 }
@@ -203,8 +237,13 @@ func Shard(body []byte, workers int) int {
 	return int(h.Sum32() % uint32(workers)) //nolint:gosec // workers is small and positive
 }
 
-func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg) {
-	start := time.Now()
+// handle tries one message and settles it with the server, unless the
+// outcome is Held.
+func (r *Runner) handle(ctx context.Context, log *slog.Logger, d delivery, permit *breaker.Permit) Outcome {
+	msg, start := d.msg, time.Now()
+	if start.Sub(d.received) > r.AckWait/4 {
+		_ = msg.InProgress() // give the handler a full ack deadline
+	}
 	attempt := 1
 	var streamSeq uint64
 	if md, err := msg.Metadata(); err == nil {
@@ -233,31 +272,38 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg
 	env, err := messaging.Decode(msg.Data())
 	if err != nil {
 		spanErr = err
-		r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
-		span.SetAttributes(attribute.String("consumer.outcome", string(DeadLettered)))
-		return
+		o := r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
+		span.SetAttributes(attribute.String("consumer.outcome", string(o)))
+		return o
 	}
 	log = log.With("message_id", env.ID, "order_id", env.OrderID)
 	span.SetAttributes(semconv.MessagingMessageID(env.ID.String()), tracing.OrderID(env.OrderID.String()))
 
 	hctx, cancel := context.WithTimeout(ctx, r.HandlerTimeout)
-	err = r.safeHandle(hctx, env)
+	err = r.safeHandle(breaker.NewContext(hctx, permit), env)
 	cancel()
 	spanErr = err
 
+	outcome := Retried
 	switch {
 	case err == nil:
 		if ackErr := msg.Ack(); ackErr != nil {
 			log.Warn("ack failed; message will be redelivered", "err", ackErr)
 		}
+		outcome = Acked
 		r.outcome(msg.Subject(), Acked, start)
-		span.SetAttributes(attribute.String("consumer.outcome", string(Acked)))
 	case ctx.Err() != nil:
 		// Shutting down: let the message be redelivered promptly elsewhere.
 		_ = msg.Nak()
-	case IsPermanent(err) || attempt >= r.MaxAttempts:
-		r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
-		span.SetAttributes(attribute.String("consumer.outcome", string(DeadLettered)))
+		return Retried
+	case IsPermanent(err):
+		outcome = r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
+	case permit.Blamed():
+		log.Warn("dependency down; holding the message", "err", err)
+		outcome = Held
+		r.outcome(msg.Subject(), Held, start)
+	case attempt >= r.MaxAttempts:
+		outcome = r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
 	default:
 		delay := r.Backoff.Delay(attempt)
 		log.Warn("handler failed; retrying", "err", err, "retry_in", delay.String())
@@ -265,8 +311,9 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, msg jetstream.Msg
 			log.Warn("nak failed", "err", nakErr)
 		}
 		r.outcome(msg.Subject(), Retried, start)
-		span.SetAttributes(attribute.String("consumer.outcome", string(Retried)))
 	}
+	span.SetAttributes(attribute.String("consumer.outcome", string(outcome)))
+	return outcome
 }
 
 // safeHandle converts a handler panic into a permanent error so one poison
@@ -282,8 +329,8 @@ func (r *Runner) safeHandle(ctx context.Context, env messaging.Envelope) (err er
 
 // deadLetter publishes the original message to dlq.<name> with failure
 // headers, then acks the original. If the DLQ publish fails the original is
-// nak'd instead, so nothing is lost.
-func (r *Runner) deadLetter(ctx context.Context, log *slog.Logger, msg jetstream.Msg, attempt int, streamSeq uint64, cause error, start time.Time) {
+// nak'd instead, so nothing is lost. It returns what happened.
+func (r *Runner) deadLetter(ctx context.Context, log *slog.Logger, msg jetstream.Msg, attempt int, streamSeq uint64, cause error, start time.Time) Outcome {
 	dlq := nats.NewMsg(messaging.DLQSubjectPrefix + r.Name)
 	dlq.Data = msg.Data()
 	for k, vs := range msg.Headers() {
@@ -313,13 +360,14 @@ func (r *Runner) deadLetter(ctx context.Context, log *slog.Logger, msg jetstream
 		log.Error("dead-letter publish failed; will retry", "err", err)
 		_ = msg.NakWithDelay(r.Backoff.Delay(attempt))
 		r.outcome(msg.Subject(), Retried, start)
-		return
+		return Retried
 	}
 	log.Error("message dead-lettered", "err", cause)
 	if err := msg.Ack(); err != nil {
 		log.Warn("ack after dead-letter failed", "err", err)
 	}
 	r.outcome(msg.Subject(), DeadLettered, start)
+	return DeadLettered
 }
 
 func (r *Runner) outcome(subject string, o Outcome, start time.Time) {
