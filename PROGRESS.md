@@ -197,3 +197,27 @@ Test status: `go test -race ./...` passes: 133 top-level tests (182 incl. subtes
 promtool: config + rule tests pass (10 rules).
 
 Next ideas: Grafana panel for cancel requests; partition inbox by day at very high volume.
+
+## Improvement — Dec 27, 3:20 AM (Phoenix): circuit breakers that hold messages
+
+Done:
+- `internal/breaker`: failure ratio over a sliding window, exponential open interval, FIFO single probes. `Acquire`
+  blocks instead of rejecting; `Do` records a call; `Permit.Blamed` says a failure belongs to the outage. A nil breaker
+  is always closed (`BREAKER_FAILURE_RATIO=0`).
+- `consumer.Runner.Breaker`: workers wait while it is open; a blamed failure is `held` (requeued locally at the back of
+  the shard, attempt not counted). `GuardedGateway` / `GuardedCarrier` classify declines etc. as healthy.
+- Fixed on the way: messages queued in the runner behind slow ones for longer than `AckWait` were redelivered, and each
+  redelivery used up an attempt. `keepAlive` now renews their ack deadline. Shard queues are unbounded in the runner and
+  bounded by the server's `MaxAckPending`.
+- Metrics `eop_breaker_state`, `eop_breaker_transitions_total`, outcome `held`; alert `EOPDependencyDown` with a promtool
+  test (a breaker resting half-open for lack of traffic does not fire it); two Grafana panels; breaker state on
+  `GET /admin/gateway` and as a dashboard pill; the smoke test rides out a gateway outage.
+- Measured (README): 30 s outage at 5 orders/s: 121 dead letters -> 0, 703 failed gateway calls -> 13.
+
+Test status: `go test -race ./...` passes: 148 top-level tests. golangci-lint: 0 issues. promtool: 11 rules pass.
+Smoke test passes locally against the real binaries.
+
+`TestChaosWithDeadlines` was suspected of being flaky; 18 runs under load all passed.
+
+Next ideas: carry the saga deadline in `cmd.payment.charge` so a held charge that is already too late is refused
+instead of charged and refunded; Grafana panel for cancel requests.

@@ -181,11 +181,26 @@ async function place(name) {
 
 async function refreshAll() {
   try {
-    await Promise.all([refreshStats(), refreshStuck(), refreshOrders(), refreshDLQ(), refreshDetail()]);
+    await Promise.all([refreshStats(), refreshStuck(), refreshOrders(), refreshDLQ(), refreshDetail(), refreshBreaker()]);
     $("#conn").textContent = "live"; $("#conn").className = "pill s-COMPLETED";
   } catch (e) {
     $("#conn").textContent = "disconnected"; $("#conn").className = "pill s-CANCELLED";
   }
+}
+
+const BREAKER = {
+  closed: ["Gateway healthy", "s-COMPLETED"],
+  half_open: ["Gateway breaker half-open: one charge at a time", "s-COMPENSATING"],
+  open: ["Gateway breaker open: charges on hold", "s-CANCELLED"],
+};
+
+// Shows whether payment messages flow or wait for the gateway to recover.
+async function refreshBreaker() {
+  const pill = $("#breaker");
+  let known;
+  try { known = BREAKER[(await api("/api/chaos/payment")).breaker]; } catch { /* payment service down: hide it */ }
+  pill.hidden = !known;
+  if (known) [pill.textContent, pill.className] = [known[0], `pill ${known[1]}`];
 }
 
 async function initChaos() {

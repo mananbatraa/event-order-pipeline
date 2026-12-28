@@ -81,6 +81,20 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$API/v1/orders/$done_id/
 [ "$code" = 409 ] || { echo "FAIL: cancelling completed $done_id returned $code, want 409"; exit 1; }
 echo "ok   customer cancel: stuck $id -> CANCELLED, completed $done_id refused (409)"
 
+# Gateway outage: the breaker opens, the charges wait instead of going to the
+# DLQ, and every order completes by itself once the gateway is back.
+gateway() { curl -fsS -X PUT localhost:8082/admin/gateway -H 'Content-Type: application/json' -d "{\"failure_rate\":$1}" >/dev/null; }
+breaker() { curl -fsS localhost:8082/metrics | awk '$1 == "eop_breaker_state{dependency=\"payment-gateway\"}" {print $2}'; }
+gateway 1
+outage_ids=()
+for _ in $(seq 1 15); do outage_ids+=("$(place tok_visa US SKU-MOUSE 1)"); done
+for _ in $(seq 1 30); do [ "$(breaker)" = 2 ] && break; sleep 0.5; done
+[ "$(breaker)" = 2 ] || { echo "FAIL: gateway is down but its breaker is $(breaker), want 2 (open)"; exit 1; }
+sleep 3
+gateway 0
+for oid in "${outage_ids[@]}"; do expect "$oid" COMPLETED >/dev/null || { echo "FAIL: $oid did not survive the gateway outage"; exit 1; }; done
+echo "ok   gateway outage: breaker opened, ${#outage_ids[@]} orders waited and completed"
+
 # Every service exposes Prometheus metrics, and they agree with what happened.
 for port in 8080 8081 8082 8083 8090; do
   body=$(curl -fsS "localhost:$port/metrics")

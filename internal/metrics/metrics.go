@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/mananbatraa/event-order-pipeline/internal/breaker"
 	"github.com/mananbatraa/event-order-pipeline/internal/consumer"
 	"github.com/mananbatraa/event-order-pipeline/internal/saga"
 )
@@ -27,6 +28,8 @@ type Metrics struct {
 
 	ConsumerMessages *prometheus.CounterVec   // consumer, subject, outcome
 	ConsumerDuration *prometheus.HistogramVec // consumer, outcome
+	BreakerState     *prometheus.GaugeVec     // dependency
+	BreakerChanges   *prometheus.CounterVec   // dependency, to
 	OutboxPublished  *prometheus.CounterVec   // schema
 	InboxPruned      *prometheus.CounterVec   // schema
 	OrdersPlaced     prometheus.Counter
@@ -45,13 +48,21 @@ func New() *Metrics {
 		Registry: reg,
 		ConsumerMessages: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: Namespace, Name: "consumer_messages_total",
-			Help: "Messages settled by a consumer, by outcome (acked, retried, dead_lettered).",
+			Help: "Deliveries tried by a consumer, by outcome (acked, retried, held, dead_lettered).",
 		}, []string{"consumer", "subject", "outcome"}),
 		ConsumerDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: Namespace, Name: "consumer_handle_seconds",
 			Help:    "Time spent handling one delivery.",
 			Buckets: []float64{.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
 		}, []string{"consumer", "outcome"}),
+		BreakerState: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: Namespace, Name: "breaker_state",
+			Help: "Circuit breaker of a third-party dependency: 0 closed, 1 half-open, 2 open.",
+		}, []string{"dependency"}),
+		BreakerChanges: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: Namespace, Name: "breaker_transitions_total",
+			Help: "Circuit breaker transitions, by the state entered.",
+		}, []string{"dependency", "to"}),
 		OutboxPublished: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: Namespace, Name: "outbox_published_total",
 			Help: "Outbox rows published to the broker.",
@@ -94,7 +105,7 @@ func New() *Metrics {
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		m.ConsumerMessages, m.ConsumerDuration, m.OutboxPublished, m.InboxPruned, m.OrdersPlaced,
+		m.ConsumerMessages, m.ConsumerDuration, m.BreakerState, m.BreakerChanges, m.OutboxPublished, m.InboxPruned, m.OrdersPlaced,
 		m.SagaTransitions, m.SagaTimeouts, m.CancelRequests, m.OrderDuration, m.HTTPRequests, m.HTTPDuration,
 	)
 	return m
@@ -110,6 +121,17 @@ func (m *Metrics) ConsumerHook(name string) func(subject string, o consumer.Outc
 	return func(subject string, o consumer.Outcome, d time.Duration) {
 		m.ConsumerMessages.WithLabelValues(name, subject, string(o)).Inc()
 		m.ConsumerDuration.WithLabelValues(name, string(o)).Observe(d.Seconds())
+	}
+}
+
+// BreakerHook returns a breaker.Config OnChange callback for dependency, and
+// exports the breaker as closed until it changes.
+func (m *Metrics) BreakerHook(dependency string) func(from, to breaker.State) {
+	g := m.BreakerState.WithLabelValues(dependency)
+	g.Set(float64(breaker.Closed))
+	return func(_, to breaker.State) {
+		g.Set(float64(to))
+		m.BreakerChanges.WithLabelValues(dependency, to.String()).Inc()
 	}
 }
 

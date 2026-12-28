@@ -16,7 +16,9 @@ func TestLoadCommonDefaults(t *testing.T) {
 	if c.HTTPAddr != ":9000" || c.NATSURL != "nats://127.0.0.1:4222" || c.ConsumerMaxAttempts != 5 ||
 		c.OutboxPollInterval != time.Second || c.LogLevel != slog.LevelInfo || c.ServiceName != "svc" ||
 		c.ConsumerWorkers != 8 || c.DBMaxConns != 20 || c.OutboxMaxInFlight != 64 ||
-		c.InboxRetention != 14*24*time.Hour || c.InboxPruneInterval != 5*time.Minute || c.InboxPruneBatch != 1000 {
+		c.InboxRetention != 14*24*time.Hour || c.InboxPruneInterval != 5*time.Minute || c.InboxPruneBatch != 1000 ||
+		c.BreakerWindow != 20 || c.BreakerMinCalls != 10 || c.BreakerFailureRatio != 0.5 ||
+		c.BreakerOpenMin != time.Second || c.BreakerOpenMax != 30*time.Second {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
 }
@@ -33,13 +35,15 @@ func TestLoadCommonOverridesAndErrors(t *testing.T) {
 	}
 
 	bad := FromMap(map[string]string{"CONSUMER_MAX_ATTEMPTS": "zero", "OUTBOX_POLL_INTERVAL": "soon", "LOG_LEVEL": "loud", "OUTBOX_BATCH_SIZE": "0", "OUTBOX_MAX_IN_FLIGHT": "0",
-		"CONSUMER_WORKERS": "0", "DB_MAX_CONNS": "-1", "INBOX_RETENTION": "24h", "INBOX_PRUNE_INTERVAL": "0s", "INBOX_PRUNE_BATCH": "0"})
+		"CONSUMER_WORKERS": "0", "DB_MAX_CONNS": "-1", "INBOX_RETENTION": "24h", "INBOX_PRUNE_INTERVAL": "0s", "INBOX_PRUNE_BATCH": "0",
+		"BREAKER_FAILURE_RATIO": "1.1", "BREAKER_MIN_CALLS": "30", "BREAKER_OPEN_MIN": "1m"})
 	LoadCommon(bad, "svc", ":1")
 	err := bad.Err()
 	if err == nil {
 		t.Fatal("expected errors")
 	}
-	for _, want := range []string{"DATABASE_URL is required", "CONSUMER_MAX_ATTEMPTS", "OUTBOX_POLL_INTERVAL", "LOG_LEVEL", "OUTBOX_BATCH_SIZE", "OUTBOX_MAX_IN_FLIGHT", "CONSUMER_WORKERS", "DB_MAX_CONNS", "INBOX_RETENTION must be 0 (keep forever) or at least the pipeline stream's max age (168h0m0s)", "INBOX_PRUNE_INTERVAL", "INBOX_PRUNE_BATCH"} {
+	for _, want := range []string{"DATABASE_URL is required", "CONSUMER_MAX_ATTEMPTS", "OUTBOX_POLL_INTERVAL", "LOG_LEVEL", "OUTBOX_BATCH_SIZE", "OUTBOX_MAX_IN_FLIGHT", "CONSUMER_WORKERS", "DB_MAX_CONNS", "INBOX_RETENTION must be 0 (keep forever) or at least the pipeline stream's max age (168h0m0s)", "INBOX_PRUNE_INTERVAL", "INBOX_PRUNE_BATCH",
+		"BREAKER_FAILURE_RATIO", "BREAKER_MIN_CALLS", "BREAKER_OPEN_MIN"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q missing %q", err, want)
 		}

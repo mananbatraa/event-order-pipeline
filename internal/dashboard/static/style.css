@@ -41,6 +41,7 @@ tbody tr.clickable { cursor: pointer; }
 tbody tr.clickable:hover, tbody tr.selected { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid currentColor; }
+.pill[hidden] { display: none; }
 .s-PENDING, .s-RESERVED, .s-PAID { color: var(--info); }
 .s-COMPLETED, .s-replayed { color: var(--ok); }
 .s-COMPENSATING, .s-pending { color: var(--warn); }

@@ -4,16 +4,30 @@ import (
 	"net/http"
 
 	"github.com/mananbatraa/event-order-pipeline/internal/app"
+	"github.com/mananbatraa/event-order-pipeline/internal/breaker"
 )
 
 // AdminAPI lets operators (and the demo) change the fake gateway's failure
-// rate at runtime to simulate an outage.
-type AdminAPI struct{ Gateway *FakeGateway }
+// rate at runtime to simulate an outage, and shows what the breaker makes of
+// it.
+type AdminAPI struct {
+	Gateway *FakeGateway
+	Breaker *breaker.Breaker
+}
+
+type gatewayStatus struct {
+	FailureRate float64 `json:"failure_rate"`
+	Breaker     string  `json:"breaker"` // closed, half_open or open
+}
+
+func (a AdminAPI) status() gatewayStatus {
+	return gatewayStatus{FailureRate: a.Gateway.FailureRate(), Breaker: a.Breaker.State().String()}
+}
 
 // Register adds the admin routes.
 func (a AdminAPI) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/gateway", func(w http.ResponseWriter, _ *http.Request) {
-		app.WriteJSON(w, http.StatusOK, map[string]float64{"failure_rate": a.Gateway.FailureRate()})
+		app.WriteJSON(w, http.StatusOK, a.status())
 	})
 	mux.HandleFunc("PUT /admin/gateway", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -28,6 +42,6 @@ func (a AdminAPI) Register(mux *http.ServeMux) {
 			return
 		}
 		a.Gateway.SetFailureRate(body.FailureRate)
-		app.WriteJSON(w, http.StatusOK, map[string]float64{"failure_rate": body.FailureRate})
+		app.WriteJSON(w, http.StatusOK, a.status())
 	})
 }

@@ -146,6 +146,14 @@ type Common struct {
 	InboxPruneInterval time.Duration
 	InboxPruneBatch    int
 
+	// The breaker guards the third party a service calls (payment gateway,
+	// carrier). BreakerFailureRatio 0 disables it.
+	BreakerWindow       int
+	BreakerMinCalls     int
+	BreakerFailureRatio float64
+	BreakerOpenMin      time.Duration
+	BreakerOpenMax      time.Duration
+
 	// OTLPEndpoint is where traces are exported (OTLP/HTTP); empty disables
 	// export but keeps trace-context propagation.
 	OTLPEndpoint     string
@@ -176,6 +184,11 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 		InboxRetention:      e.Duration("INBOX_RETENTION", DefaultInboxRetention),
 		InboxPruneInterval:  e.Duration("INBOX_PRUNE_INTERVAL", 5*time.Minute),
 		InboxPruneBatch:     e.Int("INBOX_PRUNE_BATCH", 1000),
+		BreakerWindow:       e.Int("BREAKER_WINDOW", 20),
+		BreakerMinCalls:     e.Int("BREAKER_MIN_CALLS", 10),
+		BreakerFailureRatio: e.Float("BREAKER_FAILURE_RATIO", 0.5),
+		BreakerOpenMin:      e.Duration("BREAKER_OPEN_MIN", time.Second),
+		BreakerOpenMax:      e.Duration("BREAKER_OPEN_MAX", 30*time.Second),
 		OTLPEndpoint: e.String("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
 			e.String("OTEL_EXPORTER_OTLP_ENDPOINT", "")),
 		TraceSampleRatio: e.Float("OTEL_TRACES_SAMPLER_ARG", 1),
@@ -211,6 +224,15 @@ func LoadCommon(e *Env, service, defaultAddr string) Common {
 	}
 	if c.InboxPruneBatch < 1 {
 		e.errs = append(e.errs, "INBOX_PRUNE_BATCH must be at least 1")
+	}
+	if c.BreakerFailureRatio < 0 || c.BreakerFailureRatio > 1 {
+		e.errs = append(e.errs, "BREAKER_FAILURE_RATIO must be between 0 (disabled) and 1")
+	}
+	if c.BreakerMinCalls < 1 || c.BreakerWindow < c.BreakerMinCalls {
+		e.errs = append(e.errs, "BREAKER_MIN_CALLS must be at least 1 and at most BREAKER_WINDOW")
+	}
+	if c.BreakerOpenMin <= 0 || c.BreakerOpenMax < c.BreakerOpenMin {
+		e.errs = append(e.errs, "BREAKER_OPEN_MIN must be positive and at most BREAKER_OPEN_MAX")
 	}
 	return c
 }

@@ -8,6 +8,9 @@ correct when the network, the broker and third parties misbehave:
 - **Transactional outbox** in Postgres, relayed to **NATS JetStream** (LISTEN/NOTIFY wake-ups, ordered, single active relay)
 - **Idempotent consumers** through a per-service **inbox** table, plus broker-side de-duplication
 - **Retries with exponential backoff and jitter**, then a **dead-letter queue** with a **replay tool** (`dlqctl`) and dashboard buttons
+- **Circuit breakers that hold instead of reject**: while the payment gateway or carrier is down, its messages wait
+  without using up their attempts and resume by themselves. A 30 s outage at 5 orders/s dead-lettered 121 orders
+  before and none now ([details](#third-party-outages))
 - An **orchestrated saga** with **compensations**: release stock, refund payment, cancel shipment
 - **Saga deadlines**: a timeout scanner compensates orders stuck on a slow or dead participant, and compensations
   leave **tombstones** so a late command (still retrying, or replayed from the DLQ) cannot take money or stock
@@ -26,7 +29,7 @@ correct when the network, the broker and third parties misbehave:
 
 ![Dashboard](docs/dashboard.png)
 
-*A payment gateway outage: ten charges failed 5 times each and sit in the DLQ. The stuck-orders panel lists every
+*A payment gateway outage with the circuit breaker turned off: ten charges failed 5 times each and sit in the DLQ. The stuck-orders panel lists every
 order that is overdue, has timed out, or has not moved for 30 s, with the dead letters holding it up, one click
 from replay.*
 
@@ -146,6 +149,43 @@ interleavings of cancels, timeouts, delayed commands and late replies, and `Test
 half of 60 chaos orders at random moments in the real pipeline: every accepted cancel ends `CANCELLED` holding no
 stock, money or shipment, and only completed orders refuse one.
 
+### Third-party outages
+
+Retries are for blips. When the payment gateway is down for minutes, retrying every message on its own burns through
+the attempts of each one, hammers a provider that is trying to recover, and leaves an operator to replay a DLQ full
+of perfectly good orders. So the payment and shipping services put a circuit breaker (`internal/breaker`) around
+their third party. Unlike a request/response service, a consumer never has to fail fast: it can simply keep the
+message.
+
+```mermaid
+stateDiagram-v2
+    Closed --> Open: at least 50% of the last 20 calls failed (10 or more seen)
+    Open --> HalfOpen: after 1 s, doubling up to 30 s
+    HalfOpen --> Open: the probe failed
+    HalfOpen --> Closed: 2 probes succeeded
+```
+
+- **While it is open, consumer workers wait before taking the next message.** Messages already fetched keep their
+  JetStream ack deadline alive, so waiting causes no redeliveries. The rest stay in the stream.
+- **A failure caused by the outage is not counted.** If a call fails and the breaker is not closed, the message goes to
+  the back of its worker's queue with its attempt count unchanged. Only the failures that lead up to the breaker opening
+  count: at most 9 per replica with the defaults, so a sustained outage dead-letters at most one message each (that takes 5).
+- **Probes are real messages, one at a time, first come first served.** A message that can never succeed fails its probe and goes to
+  the back, so it cannot keep the breaker open while healthy messages wait. Once the breaker is closed it is an
+  ordinary failing message again and ends in the DLQ.
+- **Only outages count as failures.** A declined card or an unserviceable country is an answer from a healthy provider.
+  Timeouts count; calls cancelled by our own shutdown do not. Results of calls that started before the breaker last
+  changed state are ignored.
+
+![Dashboard during an outage](docs/outage.png)
+
+*The gateway is down and 20 orders were just placed: the charges wait on hold, and none is dead-lettered.*
+
+Two limits to know about. Saga deadlines keep running, so an outage longer than `SAGA_STEP_TIMEOUT` still cancels the
+orders waiting on it; a held charge may then go through and be refunded right after (`TestGatewayOutageLongerThanDeadline`
+checks that no money or stock is kept). And each replica has its own breaker, so with N replicas a provider sees up to
+N probes at a time.
+
 ### Message flow and delivery guarantees
 
 | Hop | Mechanism | Guarantee |
@@ -197,7 +237,8 @@ docker compose exec dashboard dlqctl discard 2
 
 Replay republishes the original envelope unchanged (same id, so the consumer's inbox still protects against a
 double effect) under a new broker dedup id (`<id>:replay:<n>`). To see the whole loop, drag the dashboard's
-"payment gateway failure rate" slider to 100%, place an order, wait for it to dead-letter, set the slider back to 0%,
+"payment gateway failure rate" slider to 100%, place one order (several would trip the
+[circuit breaker](#third-party-outages) and wait instead), wait for it to dead-letter, set the slider back to 0%,
 and press Replay: the order continues from `RESERVED` to `COMPLETED`.
 
 ### Stuck orders
@@ -248,6 +289,9 @@ All services read environment variables:
 | `INBOX_RETENTION` | `336h` (14d) | how long processed-message (inbox) rows are kept; `0` keeps them forever; anything else must be at least the pipeline stream's max age (`168h`), or startup fails |
 | `INBOX_PRUNE_INTERVAL` / `INBOX_PRUNE_BATCH` | `5m` / `1000` | how often the inbox pruner runs; rows deleted per transaction |
 | `OUTBOX_MAX_IN_FLIGHT` | `64` | relay publishes awaiting their JetStream ack at once; `1` = one message per round trip, strict order across failures |
+| `BREAKER_FAILURE_RATIO` | `0.5` | payment and shipping: share of failed calls that opens the third party's circuit breaker; `0` disables it |
+| `BREAKER_WINDOW` / `BREAKER_MIN_CALLS` | `20` / `10` | recent calls the ratio is computed over; calls needed before it may open |
+| `BREAKER_OPEN_MIN` / `BREAKER_OPEN_MAX` | `1s` / `30s` | wait before the first probe; upper bound as it doubles after each failed probe |
 | `CONSUMER_WORKERS` | `8` | concurrent handlers per consumer, sharded by order id |
 | `DB_MAX_CONNS` | `20` | Postgres pool size per service |
 | `SAGA_STEP_TIMEOUT` | `60s` | order-service: how long a forward step may wait before the saga compensates |
@@ -273,7 +317,8 @@ in Postgres is read at scrape time, so it survives restarts and is correct with 
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `eop_consumer_messages_total{consumer,subject,outcome}` | counter | deliveries acked, retried or dead-lettered |
+| `eop_consumer_messages_total{consumer,subject,outcome}` | counter | deliveries acked, retried, held (dependency down, not counted as an attempt) or dead-lettered |
+| `eop_breaker_state{dependency}`, `eop_breaker_transitions_total{dependency,to}` | gauge, counter | circuit breaker of the payment gateway / carrier: 0 closed, 1 half-open, 2 open |
 | `eop_consumer_handle_seconds{consumer,outcome}` | histogram | time per delivery |
 | `eop_outbox_published_total{schema}` | counter | rows relayed to JetStream |
 | `eop_outbox_pending{schema}`, `eop_outbox_oldest_pending_seconds{schema}` | gauge (scrape-time) | relay backlog and lag |
@@ -287,7 +332,7 @@ in Postgres is read at scrape time, so it survives restarts and is correct with 
 | `eop_dead_letters{status}` | gauge (scrape-time) | DLQ pending / replayed / discarded |
 | `eop_http_requests_total{route,code}`, `eop_http_request_seconds{route}` | counter, histogram | by ServeMux pattern, so ids do not explode cardinality |
 
-[`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) has ten alerts (service down, outbox lag over 30s,
+[`deploy/prometheus/alerts.yml`](deploy/prometheus/alerts.yml) has eleven alerts (service down, a third party down, outbox lag over 30s,
 pending dead letters, overdue orders, an order in flight for over 10 minutes, saga timeouts, consumer retry ratio over 25%, p99 order latency over 10s,
 metrics database errors, an inbox row older than 15 days because the pruner stalled). [`alerts_test.yml`](deploy/prometheus/alerts_test.yml) unit-tests each one with
 `promtool test rules` in CI, and a Go test fails if an alert reads a metric no service exports.
@@ -354,7 +399,7 @@ dashboard: the `dlq replay` span (with a link to the operator's request) continu
 `make up-observability` provisions Prometheus and Jaeger datasources and the
 [pipeline dashboard](deploy/grafana/dashboards/pipeline.json): throughput and end-to-end latency percentiles,
 the oldest in-flight order, orders by saga state, transitions, timeouts and compensations, consumer outcomes, handler latency and retry ratio,
-outbox throughput, backlog and lag, dead letters, inbox retention (oldest row, rows pruned), and HTTP rate and latency by route. A Go test checks the dashboard
+outbox throughput, backlog and lag, dead letters, circuit breaker state and held messages, inbox retention (oldest row, rows pruned), and HTTP rate and latency by route. A Go test checks the dashboard
 JSON, its datasource ids, and that every query uses a metric the services export.
 
 ![Grafana dashboard under load](docs/grafana.png)
@@ -415,6 +460,21 @@ CARRIER_FAILURE_RATE=0` to reproduce the numbers above.
 
 Reproduce: `docker compose up -d --build`, then `CONSUMER_WORKERS=1 docker compose up -d` to compare, and
 `go run ./cmd/loadgen -n 1000 -c 32` (add `-rate 100` for a steady load, `-json` for machine-readable output).
+
+### Gateway outage
+
+Two copies of the services side by side (local Postgres 16 and NATS), 175 orders at 5 per second, gateway failing every call for 30 s
+in the middle, default settings:
+
+| | Breaker off (`BREAKER_FAILURE_RATIO=0`) | Breaker on |
+| --- | --- | --- |
+| Orders dead-lettered, waiting for an operator | 121 | **0** |
+| Orders completed 10 s after the gateway came back | 54 of 175 | **175 of 175** |
+| Failed calls sent to the gateway | 703 | **13** |
+| Slowest order | needs a manual replay | 32.4 s |
+
+The breaker opened within 2 s of the first failure and probed after 1, 2, 4, 8 and 16 s. How long orders wait after a recovery depends on
+where in that schedule it falls: at worst `BREAKER_OPEN_MAX` (30 s).
 
 ### Inbox pruning
 
@@ -514,16 +574,17 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | DLQ store | the recorder is idempotent per DLQ stream sequence and takes ids from the envelope; replay publishes on the original subject with a fresh broker dedup id and resolves the row; a failed publish leaves it pending; replay and discard refuse resolved or missing dead letters; 8 concurrent replays publish once; list filters, limits and counts |
 | Outbox | only committed rows are relayed, in order; stop-and-resume on publish failure; pipelined publishing overlaps round trips, never exceeds its in-flight limit, stores a 500-message backlog in exact commit order in a real JetStream, and on a rejected or unsendable message marks only what the broker acknowledged and retries the failure before the unsent rest; `MaxInFlight=1` stays strict; one span per publish with the broker's verdict; NOTIFY wake-up; crash-after-publish republish de-duplicated by JetStream; only one of two relays active; retention cleanup |
 | Inbox | duplicates skipped; failed handlers leave no record; 8 concurrent duplicates processed once. Retention: only rows past the window are pruned, per schema, in batches; a row with a pending dead letter for its consumer is kept (and goes once the dead letter is resolved); a redelivery inside the window is still a duplicate after a prune; four replicas pruning at once delete every row exactly once; a replica yields while another holds the prune lock; `0` disables it; config refuses a window shorter than the stream's max age |
-| Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order |
-| End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds |
-| Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order. A third cancels half the orders at random moments (in every saga state) |
+| Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order; messages queued longer than the ack deadline are not redelivered; an outage longer than every retry together dead-letters nothing and lets only probes through; a message that always fails cannot keep the breaker open and still reaches the DLQ |
+| Circuit breaker | on a fake clock (`testing/synctest`): failure ratio over the sliding window, declines and cancelled calls ignored, probe back-off and cap, one probe at a time in arrival order, abandoned waiters and probes that never call give their slot back, stale results ignored |
+| End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds; a gateway outage with 40 orders waiting, with and without the breaker, and one that outlasts the saga deadlines |
+| Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order. A third cancels half the orders at random moments (in every saga state). A fourth has breakers opening and probing throughout |
 | Metrics | hooks, route-pattern labels, `/metrics` output, scrape-time database gauges (and a broken database reported, not panicked on), alert rules and the Grafana dashboard only use exported metrics |
 | Tracing | propagation round trips (map and NATS headers), parent-based sampling, error status; the relay's publish span continues the enqueuing transaction's trace; the consumer's process span is a child of the producer; a whole saga (and a timed-out one) is one trace with no orphans; a DLQ replay continues the order's trace and links the operator's request; the dashboard forwards trace context |
 | Load generator | percentiles, a full run against a fake API, rate limiting, timeouts |
 | Dashboard, dlqctl, migrations, config | proxying, DLQ actions and status codes, degraded upstream, CLI commands (`stuck` lists the urgent order first with its blocking dead letter), concurrent migrations |
 
 CI runs lint, the full suite with the race detector against Postgres 16, `promtool` config checks and alert-rule
-unit tests, a `docker compose` smoke test of every saga path (including cancelling a stuck order through the dashboard), the stuck listing (API and `dlqctl stuck`) and every
+unit tests, a `docker compose` smoke test of every saga path (including cancelling a stuck order through the dashboard and riding out a gateway outage), the stuck listing (API and `dlqctl stuck`) and every
 service's `/metrics`, and an observability job that boots the monitoring profile and runs
 [`scripts/observability-check.sh`](scripts/observability-check.sh): one order's trace must reach Jaeger with spans
 from all four services, every Prometheus target must be up with every alert rule loaded, and Grafana must have the
@@ -541,6 +602,7 @@ internal/payment         payment participant + fake idempotent gateway
 internal/shipping        shipping participant + fake carrier
 internal/outbox          transactional outbox + relay
 internal/inbox           idempotent message processing
+internal/breaker         circuit breaker whose callers wait instead of failing
 internal/consumer        JetStream consumer runner: order-keyed workers, backoff, retries, DLQ
 internal/metrics         Prometheus registry, hooks, scrape-time database collector
 internal/tracing         OpenTelemetry setup, W3C propagation through outbox rows and NATS headers

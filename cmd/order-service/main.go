@@ -47,7 +47,7 @@ func run(ctx context.Context) error {
 		app.Server(cfg.HTTPAddr, deps.Observe(mux, &metrics.DBCollector{OutboxSchemas: []string{orders.Schema}, InboxSchemas: []string{orders.Schema}, Orders: true})),
 		deps.Relay(orders.Schema),
 		deps.InboxPruner(orders.Schema),
-		deps.Consumer(orders.SagaConsumer, orders.SagaSubjects, orch.Handle),
+		deps.Consumer(orders.SagaConsumer, orders.SagaSubjects, orch.Handle, nil),
 		app.Component{Name: "saga timeout scanner", Run: scanner.Run},
 	)
 }
