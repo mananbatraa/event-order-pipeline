@@ -48,7 +48,7 @@ func New() *Metrics {
 		Registry: reg,
 		ConsumerMessages: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: Namespace, Name: "consumer_messages_total",
-			Help: "Deliveries tried by a consumer, by outcome (acked, retried, held, dead_lettered).",
+			Help: "Deliveries tried by a consumer, by outcome (acked, retried, held, expired, dead_lettered).",
 		}, []string{"consumer", "subject", "outcome"}),
 		ConsumerDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: Namespace, Name: "consumer_handle_seconds",

@@ -15,13 +15,18 @@ import (
 // idempotency key: it is the JetStream Nats-Msg-Id (broker-side dedup) and
 // the key consumers record in their inbox table (consumer-side dedup).
 type Envelope struct {
-	ID            uuid.UUID       `json:"id"`
-	Type          string          `json:"type"`
-	OrderID       uuid.UUID       `json:"order_id"`
-	OccurredAt    time.Time       `json:"occurred_at"`
-	CorrelationID uuid.UUID       `json:"correlation_id"`
-	CausationID   *uuid.UUID      `json:"causation_id,omitempty"`
-	Data          json.RawMessage `json:"data"`
+	ID            uuid.UUID  `json:"id"`
+	Type          string     `json:"type"`
+	OrderID       uuid.UUID  `json:"order_id"`
+	OccurredAt    time.Time  `json:"occurred_at"`
+	CorrelationID uuid.UUID  `json:"correlation_id"`
+	CausationID   *uuid.UUID `json:"causation_id,omitempty"`
+	// Deadline is set on commands that are worth doing only until then: the
+	// sender gives up at that moment and compensates on its own, so a
+	// consumer drops the command instead of doing work that is about to be
+	// undone. Nil means the message never expires.
+	Deadline *time.Time      `json:"deadline,omitempty"`
+	Data     json.RawMessage `json:"data"`
 }
 
 // ErrInvalidEnvelope is returned by Decode for structurally invalid messages.
@@ -50,6 +55,11 @@ func (e Envelope) CausedBy(parent Envelope) Envelope {
 	e.CausationID = &id
 	e.CorrelationID = parent.CorrelationID
 	return e
+}
+
+// Expired reports whether the message's deadline has passed at now.
+func (e Envelope) Expired(now time.Time) bool {
+	return e.Deadline != nil && !now.Before(*e.Deadline)
 }
 
 // Reply builds a new envelope of type typ caused by e, for the same order.

@@ -2,7 +2,9 @@ package messaging
 
 import (
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -63,5 +65,33 @@ func TestDecodeRejectsInvalid(t *testing.T) {
 	var n struct{ A int }
 	if err := env.DecodeData(&n); !errors.Is(err, ErrInvalidEnvelope) {
 		t.Errorf("wrong shape: %v", err)
+	}
+}
+
+func TestEnvelopeDeadline(t *testing.T) {
+	env, err := New(CmdChargePayment, uuid.New(), ChargePayment{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if env.Expired(now.Add(1000 * time.Hour)) {
+		t.Error("an envelope without a deadline expired")
+	}
+	if b, _ := env.Marshal(); strings.Contains(string(b), "deadline") {
+		t.Errorf("unset deadline on the wire: %s", b)
+	}
+
+	env.Deadline = &now
+	b, _ := env.Marshal()
+	got, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Expired(now.Add(-time.Microsecond)) || !got.Expired(now) || !got.Expired(now.Add(time.Second)) {
+		t.Errorf("deadline %v (sent %v) not honoured", got.Deadline, now)
+	}
+	// The answer to a command is not bound by the command's deadline.
+	if reply, _ := got.Reply(EvtPaymentSucceeded, PaymentSucceeded{}); reply.Deadline != nil {
+		t.Error("reply inherited the deadline")
 	}
 }

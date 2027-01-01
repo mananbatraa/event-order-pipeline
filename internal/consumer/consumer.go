@@ -29,7 +29,8 @@ import (
 
 // Handler processes one decoded message. Returning nil acks it. Returning a
 // Permanent error dead-letters it immediately; any other error is retried
-// with backoff until MaxAttempts, then dead-lettered.
+// with backoff until MaxAttempts, then dead-lettered. It is not called for a
+// message whose deadline has passed.
 type Handler func(ctx context.Context, env messaging.Envelope) error
 
 // PermanentError marks a failure that retrying cannot fix.
@@ -63,6 +64,10 @@ const (
 	// Held: the dependency behind Breaker is down, so the message stays
 	// with the runner and the delivery does not count as an attempt.
 	Held Outcome = "held"
+	// Expired: the message's deadline passed before it was handled, so its
+	// sender has given up on it. It was acked without running the handler
+	// (or, if an attempt had just failed, without another one).
+	Expired Outcome = "expired"
 )
 
 // Runner consumes one durable consumer.
@@ -90,6 +95,10 @@ type Runner struct {
 	// flood the DLQ.
 	Breaker *breaker.Breaker
 
+	// Now is the clock message deadlines are checked against. Default
+	// time.Now.
+	Now func() time.Time
+
 	// OnOutcome, if set, is called after each delivery is settled, with the
 	// time spent on it.
 	OnOutcome func(subject string, o Outcome, d time.Duration)
@@ -116,6 +125,9 @@ func (r *Runner) defaults() {
 	}
 	if r.Workers <= 0 {
 		r.Workers = 1
+	}
+	if r.Now == nil {
+		r.Now = time.Now
 	}
 }
 
@@ -279,6 +291,10 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, d delivery, permi
 	log = log.With("message_id", env.ID, "order_id", env.OrderID)
 	span.SetAttributes(semconv.MessagingMessageID(env.ID.String()), tracing.OrderID(env.OrderID.String()))
 
+	if env.Expired(r.Now()) {
+		return r.expire(log, span, msg, env, start)
+	}
+
 	hctx, cancel := context.WithTimeout(ctx, r.HandlerTimeout)
 	err = r.safeHandle(breaker.NewContext(hctx, permit), env)
 	cancel()
@@ -298,6 +314,10 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, d delivery, permi
 		return Retried
 	case IsPermanent(err):
 		outcome = r.deadLetter(ctx, log, msg, attempt, streamSeq, err, start)
+	case env.Expired(r.Now()):
+		// Neither a retry nor an operator's replay could do anything.
+		log.Warn("handler failed and the deadline has passed; giving up", "err", err)
+		return r.expire(log, span, msg, env, start)
 	case permit.Blamed():
 		log.Warn("dependency down; holding the message", "err", err)
 		outcome = Held
@@ -314,6 +334,18 @@ func (r *Runner) handle(ctx context.Context, log *slog.Logger, d delivery, permi
 	}
 	span.SetAttributes(attribute.String("consumer.outcome", string(outcome)))
 	return outcome
+}
+
+// expire settles a message whose deadline has passed: its sender compensates
+// by itself, so there is nothing to do, answer or dead-letter.
+func (r *Runner) expire(log *slog.Logger, span trace.Span, msg jetstream.Msg, env messaging.Envelope, start time.Time) Outcome {
+	log.Info("message expired; dropped", "deadline", env.Deadline, "late_by", r.Now().Sub(*env.Deadline).String())
+	if err := msg.Ack(); err != nil {
+		log.Warn("ack failed; message will be redelivered", "err", err)
+	}
+	r.outcome(msg.Subject(), Expired, start)
+	span.SetAttributes(attribute.String("consumer.outcome", string(Expired)))
+	return Expired
 }
 
 // safeHandle converts a handler panic into a permanent error so one poison
