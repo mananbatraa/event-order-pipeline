@@ -158,3 +158,63 @@ func TestTimeoutScannerRunStopsOnCancel(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 }
+
+// Every forward command carries the deadline stored on the order, so a
+// participant drops it exactly when the scanner is due to compensate it.
+// Nothing else may expire: a compensation dropped for being late would leave
+// stock or money held.
+func TestCommandsCarryTheOrderDeadline(t *testing.T) {
+	pool := testutil.NewDB(t)
+	ctx := context.Background()
+	dl := Deadlines{Step: time.Hour, Compensation: time.Minute}
+	store := &Store{Pool: pool, Deadlines: dl}
+	orch := &Orchestrator{Pool: pool, Store: store, Deadlines: dl, Logger: slog.New(slog.DiscardHandler)}
+	o, _, err := store.PlaceOrder(ctx, req(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := func(subject string) messaging.Envelope {
+		t.Helper()
+		var body []byte
+		if err := pool.QueryRow(ctx, "SELECT body FROM orders.outbox WHERE subject = $1", subject).Scan(&body); err != nil {
+			t.Fatalf("%s: %v", subject, err)
+		}
+		env, err := messaging.Decode(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+	apply := func(event string) {
+		t.Helper()
+		env, err := messaging.New(event, o.ID, map[string]string{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := orch.Handle(ctx, env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct{ event, command string }{
+		{"", messaging.CmdReserveInventory},
+		{messaging.EvtInventoryReserved, messaging.CmdChargePayment},
+		{messaging.EvtPaymentSucceeded, messaging.CmdScheduleShipment},
+	} {
+		if step.event != "" {
+			apply(step.event)
+		}
+		cur, err := store.Get(ctx, o.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sent(step.command).Deadline; got == nil || !got.Equal(*cur.DeadlineAt) {
+			t.Errorf("%s deadline %v, want the order's %v", step.command, got, cur.DeadlineAt)
+		}
+	}
+	apply(messaging.EvtShipmentFailed)
+	for _, typ := range []string{messaging.EvtOrderCreated, messaging.CmdRefundPayment, messaging.CmdReleaseInventory} {
+		if d := sent(typ).Deadline; d != nil {
+			t.Errorf("%s must never expire, has deadline %v", typ, d)
+		}
+	}
+}

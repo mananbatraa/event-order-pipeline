@@ -55,13 +55,15 @@ func (d Deadlines) For(s saga.Status) time.Duration {
 
 // deadline is the deadline_at value for an order entering s now (NULL for
 // terminal states). It is computed in Go rather than with now() so tests
-// can use sub-second deadlines.
-func (d Deadlines) deadline(s saga.Status) any {
+// can use sub-second deadlines, in the precision Postgres stores, because the
+// commands sent for s carry the same instant.
+func (d Deadlines) deadline(s saga.Status) *time.Time {
 	dur := d.For(s)
 	if dur == 0 {
 		return nil
 	}
-	return time.Now().Add(dur)
+	at := time.Now().Add(dur).UTC().Truncate(time.Microsecond)
+	return &at
 }
 
 // applyDecision persists a non-ignored saga decision for o, records it in
@@ -81,12 +83,14 @@ func applyDecision(ctx context.Context, tx pgx.Tx, dl Deadlines, o *Order, dec s
 	if timedOut {
 		bump = 1
 	}
+	deadline := dl.deadline(dec.Next.Status)
 	if _, err := tx.Exec(ctx, `UPDATE orders.orders SET status = $2, pending_compensations = $3, failure_reason = $4,
 		deadline_at = $5, timeouts = timeouts + $6, version = version + 1, updated_at = now() WHERE id = $1`,
-		o.ID, dec.Next.Status, pending, reason, dl.deadline(dec.Next.Status), bump); err != nil {
+		o.ID, dec.Next.Status, pending, reason, deadline, bump); err != nil {
 		return err
 	}
 	o.Status, o.PendingCompensations, o.FailureReason = dec.Next.Status, pending, dec.Next.Reason
+	o.DeadlineAt = deadline
 	detail := dec.Next.Reason
 	if dec.Retry {
 		detail = fmt.Sprintf("re-sent %d outstanding compensation(s)", len(dec.Commands))

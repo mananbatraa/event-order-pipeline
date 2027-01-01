@@ -49,6 +49,10 @@ type options struct {
 	// breakerRatio is the failure ratio that opens them (default 0.5).
 	breakerRatio float64
 	workers      int // consumer workers per service (default 4)
+	// clockOffset is added to the clock the consumers check command
+	// deadlines against. Far behind, no command ever expires and only the
+	// tombstones stand between a late command and a cancelled order.
+	clockOffset time.Duration
 }
 
 // faults makes handlers fail transiently for chosen message types, so a
@@ -162,6 +166,7 @@ func start(t *testing.T, o options) *pipeline {
 		r := &consumer.Runner{
 			JS: ns.JS, Name: name, FilterSubjects: filters, Handler: p.faults.wrap(h), MaxAttempts: o.maxAttempts,
 			Backoff: consumer.Backoff{Base: 5 * time.Millisecond, Max: 50 * time.Millisecond}, HandlerTimeout: 5 * time.Second, Logger: log, Workers: o.workers, Breaker: b,
+			Now:       func() time.Time { return time.Now().Add(o.clockOffset) },
 			OnOutcome: m.ConsumerHook(name),
 		}
 		return r.Run

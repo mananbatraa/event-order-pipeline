@@ -20,6 +20,10 @@ import (
 // the harness is a few milliseconds, so healthy steps finish well inside.
 var fast = orders.Deadlines{Step: 700 * time.Millisecond, Compensation: 500 * time.Millisecond}
 
+// clockBehind makes participants miss every command deadline, so the tests
+// below exercise what protects an order even then: the tombstones.
+const clockBehind = -time.Hour
+
 // deadLetter waits for the single pending dead letter on subject.
 func (p *pipeline) deadLetter(subject string) *dlq.DeadLetter {
 	p.t.Helper()
@@ -60,7 +64,7 @@ func (p *pipeline) historyHas(id uuid.UUID, eventType string) int {
 // A reserve command stuck in the DLQ: the saga gives up, release leaves a
 // tombstone, and the replayed reserve is refused instead of leaking stock.
 func TestTimeoutInPendingTombstonesLateReserve(t *testing.T) {
-	p := start(t, options{maxAttempts: 2, deadlines: fast})
+	p := start(t, options{maxAttempts: 2, deadlines: fast, clockOffset: clockBehind})
 	p.faults.fail(messaging.CmdReserveInventory)
 	before, _ := p.stock("SKU-MOUSE")
 	o := p.place(orderReq(payment.TokenOK, "US"))
@@ -90,7 +94,7 @@ func TestTimeoutInPendingTombstonesLateReserve(t *testing.T) {
 // A charge stuck in the DLQ: the timeout voids it at the gateway, so the
 // replayed charge cannot take money for a cancelled order.
 func TestTimeoutInReservedVoidsLateCharge(t *testing.T) {
-	p := start(t, options{maxAttempts: 2, deadlines: fast})
+	p := start(t, options{maxAttempts: 2, deadlines: fast, clockOffset: clockBehind})
 	before, _ := p.stock("SKU-MOUSE")
 	o := p.place(orderReq(payment.TokenGatewayDown, "US"))
 	d := p.deadLetter(messaging.CmdChargePayment)
@@ -114,7 +118,7 @@ func TestTimeoutInReservedVoidsLateCharge(t *testing.T) {
 // A booking stuck in the DLQ: the PAID timeout cancels the booking, refunds
 // and releases; the replayed booking request is refused.
 func TestTimeoutInPaidCancelsShipmentAndRefunds(t *testing.T) {
-	p := start(t, options{maxAttempts: 2, deadlines: fast})
+	p := start(t, options{maxAttempts: 2, deadlines: fast, clockOffset: clockBehind})
 	p.faults.fail(messaging.CmdScheduleShipment)
 	before, _ := p.stock("SKU-MOUSE")
 	o := p.place(orderReq(payment.TokenOK, "US"))
@@ -173,25 +177,31 @@ func TestChaosWithDeadlines(t *testing.T) {
 	if testing.Short() {
 		t.Skip("chaos test is slow")
 	}
-	p := start(t, options{
-		gatewayFailureRate: 0.3, carrierFailureRate: 0.3, maxAttempts: 40, duplicateEvery: true,
-		deadlines:    orders.Deadlines{Step: 400 * time.Millisecond, Compensation: 300 * time.Millisecond},
-		scanInterval: 10 * time.Millisecond, slowOrders: 15,
-	})
-	const n = 60
-	p.placeRandom(n, 13)
-	// Let late replies drain so the participants' final state is settled.
-	testutil.Eventually(t, 20*time.Second, "outboxes drained", func() bool {
-		return p.scalar(`SELECT (SELECT count(*) FROM orders.outbox WHERE published_at IS NULL) +
-			(SELECT count(*) FROM inventory.outbox WHERE published_at IS NULL) +
-			(SELECT count(*) FROM payments.outbox WHERE published_at IS NULL) +
-			(SELECT count(*) FROM shipping.outbox WHERE published_at IS NULL)`) == 0
-	})
-	time.Sleep(500 * time.Millisecond)
-	p.checkInvariants(n)
-	timedOut := p.scalar("SELECT count(DISTINCT order_id) FROM orders.order_history WHERE event_type = $1", saga.Timeout)
-	t.Logf("orders that timed out at least once: %d", timedOut)
-	if timedOut == 0 {
-		t.Fatal("no order timed out; the test is not exercising deadlines")
+	// The result must not depend on whether participants drop late commands
+	// (clocks agree) or handle them (clocks behind).
+	for name, offset := range map[string]time.Duration{"clocks agree": 0, "participants' clocks behind": clockBehind} {
+		t.Run(name, func(t *testing.T) {
+			p := start(t, options{
+				gatewayFailureRate: 0.3, carrierFailureRate: 0.3, maxAttempts: 40, duplicateEvery: true,
+				deadlines:    orders.Deadlines{Step: 400 * time.Millisecond, Compensation: 300 * time.Millisecond},
+				scanInterval: 10 * time.Millisecond, slowOrders: 15, clockOffset: offset,
+			})
+			const n = 60
+			p.placeRandom(n, 13)
+			// Let late replies drain so the participants' final state is settled.
+			testutil.Eventually(t, 20*time.Second, "outboxes drained", func() bool {
+				return p.scalar(`SELECT (SELECT count(*) FROM orders.outbox WHERE published_at IS NULL) +
+					(SELECT count(*) FROM inventory.outbox WHERE published_at IS NULL) +
+					(SELECT count(*) FROM payments.outbox WHERE published_at IS NULL) +
+					(SELECT count(*) FROM shipping.outbox WHERE published_at IS NULL)`) == 0
+			})
+			time.Sleep(500 * time.Millisecond)
+			p.checkInvariants(n)
+			timedOut := p.scalar("SELECT count(DISTINCT order_id) FROM orders.order_history WHERE event_type = $1", saga.Timeout)
+			t.Logf("orders that timed out at least once: %d", timedOut)
+			if timedOut == 0 {
+				t.Fatal("no order timed out; the test is not exercising deadlines")
+			}
+		})
 	}
 }

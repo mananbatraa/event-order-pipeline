@@ -9,6 +9,11 @@ import (
 
 // BuildCommands turns saga commands into envelopes carrying the order data
 // each participant needs, all caused by cause.
+//
+// Forward commands carry the order's deadline: once it passes, the timeout
+// scanner compensates the step whether or not it happened, so a participant
+// may drop the command without answering. Compensations and events carry none;
+// they must be handled however late they are.
 func BuildCommands(o *Order, cmds []saga.Command, cause messaging.Envelope) ([]messaging.Envelope, error) {
 	out := make([]messaging.Envelope, 0, len(cmds))
 	for _, c := range cmds {
@@ -34,6 +39,10 @@ func BuildCommands(o *Order, cmds []saga.Command, cause messaging.Envelope) ([]m
 		env, err := cause.Reply(string(c), data)
 		if err != nil {
 			return nil, err
+		}
+		switch c {
+		case saga.SendReserve, saga.SendCharge, saga.SendShip:
+			env.Deadline = o.DeadlineAt
 		}
 		out = append(out, env)
 	}
