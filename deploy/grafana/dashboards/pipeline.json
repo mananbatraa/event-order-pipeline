@@ -1116,7 +1116,7 @@
     {
       "id": 27,
       "type": "timeseries",
-      "title": "Failed probes and held messages / s",
+      "title": "Failed probes, held and expired messages / s",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1134,8 +1134,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (consumer) (rate(eop_consumer_messages_total{outcome=\"held\"}[1m]))",
-          "legendFormat": "{{consumer}}"
+          "expr": "sum by (consumer, outcome) (rate(eop_consumer_messages_total{outcome=~\"held|expired\"}[1m]))",
+          "legendFormat": "{{consumer}} {{outcome}}"
         }
       ],
       "fieldConfig": {
@@ -1161,7 +1161,7 @@
           "mode": "multi"
         }
       },
-      "description": "Deliveries that failed because the dependency is down and were kept without counting as an attempt."
+      "description": "Deliveries that failed because the dependency is down and were kept without counting as an attempt, and commands dropped because their saga deadline had passed."
     },
     {
       "id": 20,

@@ -221,3 +221,20 @@ Smoke test passes locally against the real binaries.
 
 Next ideas: carry the saga deadline in `cmd.payment.charge` so a held charge that is already too late is refused
 instead of charged and refunded; Grafana panel for cancel requests.
+
+## Improvement — Jan 1, 3:20 AM (Phoenix): commands expire with the saga
+
+Done:
+- `Envelope.Deadline` (optional): `BuildCommands` puts the order's `deadline_at` on reserve, charge and schedule.
+  Compensations and events never carry one.
+- `consumer.Runner` drops a message past its deadline: acked, outcome `expired`, handler not run, no reply (the timeout
+  scanner compensates the step for certain; a `payment.failed` reply could skip the refund of an unrecorded capture).
+  A transient failure after the deadline is dropped too instead of retried or dead-lettered; permanent errors still are.
+- Measured by `TestGatewayOutageLongerThanDeadline`: 11 of 12 customers charged and refunded -> 0.
+- `Runner.Now` is the clock. The e2e tombstone tests run with participants' clocks an hour behind, so late commands
+  still reach the tombstones; the chaos and long-outage tests run both ways.
+- Grafana panel shows expired next to held; README section "Commands expire with the saga".
+
+Test status: `go test -race ./...` passes: 154 top-level tests. golangci-lint: 0 issues.
+
+Next ideas: Grafana panel for cancel requests; finish a replayed dead letter's status as "expired" in the dashboard.

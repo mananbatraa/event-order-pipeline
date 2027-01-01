@@ -15,6 +15,9 @@ correct when the network, the broker and third parties misbehave:
 - **Saga deadlines**: a timeout scanner compensates orders stuck on a slow or dead participant, and compensations
   leave **tombstones** so a late command (still retrying, or replayed from the DLQ) cannot take money or stock
   for an order that was already cancelled
+- **Commands that expire**: each forward command carries the saga's deadline, so a participant drops work the saga has
+  already given up on. After an outage longer than the deadline, 11 of 12 waiting customers used to be charged and
+  refunded; now none is charged ([details](#commands-expire-with-the-saga))
 - **Customer cancellation** at any point before completion (`POST /v1/orders/{id}/cancel`): the saga stops mid-flight
   and compensates exactly what may have happened, racing safely against the step still in flight
 - **Order-keyed consumer workers**: parallel across orders, strictly ordered within one order (4.3x throughput)
@@ -125,6 +128,29 @@ never be abandoned, so a stuck `COMPENSATING` order re-sends its outstanding (id
 deadline until they are confirmed. `TestSagaTimeoutProperties` checks this against 5,000 randomized
 interleavings, and `TestChaosWithDeadlines` against the real pipeline.
 
+### Commands expire with the saga
+
+Tombstones make a late command harmless, but only once the compensation has arrived. When the gateway comes back after
+an outage that outlasted the deadline, the held charge is ahead of its refund in the queue, so the customer would be
+charged and refunded for an order that was already given up on. So `cmd.inventory.reserve`, `cmd.payment.charge` and
+`cmd.shipping.schedule` carry the order's `deadline_at` in their envelope (`deadline`), and the consumer runner drops
+them once it has passed:
+
+- **The handler does not run and no reply is sent.** An earlier attempt may have captured the money and crashed before
+  recording it, so answering `payment.failed` could make the saga skip the refund. Staying silent is safe because the
+  deadline is the one on the order row: the timeout scanner is certain to compensate the step, done or not.
+- **A failure after the deadline is not retried or dead-lettered**, since a replay could do nothing with it. Permanent
+  errors still go to the DLQ. Replaying an older dead letter after its deadline drops it the same way.
+- **Expired messages do not delay the rest** when a circuit breaker starts probing: they hand their probe to the next
+  message without calling the third party.
+- **Compensations and events never expire.** Dropping a refund for being late would keep the money.
+- **Correctness does not depend on clocks.** A participant whose clock runs behind handles the command and the tombstones
+  and refunds apply as before; the deadline tests run both ways. One that runs ahead gives up early, and the order is
+  cancelled at its deadline, so keep clock skew well below `SAGA_STEP_TIMEOUT`.
+
+Dropped commands are counted as `eop_consumer_messages_total{outcome="expired"}`. `TestGatewayOutageLongerThanDeadline`
+measures the effect with 12 orders waiting on a dead gateway: 11 charged and refunded when deadlines are ignored, 0 with them.
+
 ### Customer cancellation
 
 `POST /v1/orders/{id}/cancel` (optional body `{"reason": "..."}`) lets a customer back out until the order ships.
@@ -182,8 +208,7 @@ stateDiagram-v2
 *The gateway is down and 20 orders were just placed: the charges wait on hold, and none is dead-lettered.*
 
 Two limits to know about. Saga deadlines keep running, so an outage longer than `SAGA_STEP_TIMEOUT` still cancels the
-orders waiting on it; a held charge may then go through and be refunded right after (`TestGatewayOutageLongerThanDeadline`
-checks that no money or stock is kept). And each replica has its own breaker, so with N replicas a provider sees up to
+orders waiting on it; their held charges [expire](#commands-expire-with-the-saga) instead of going through. And each replica has its own breaker, so with N replicas a provider sees up to
 N probes at a time.
 
 ### Message flow and delivery guarantees
@@ -317,7 +342,7 @@ in Postgres is read at scrape time, so it survives restarts and is correct with 
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `eop_consumer_messages_total{consumer,subject,outcome}` | counter | deliveries acked, retried, held (dependency down, not counted as an attempt) or dead-lettered |
+| `eop_consumer_messages_total{consumer,subject,outcome}` | counter | deliveries acked, retried, held (dependency down, not counted as an attempt), expired (deadline passed, dropped) or dead-lettered |
 | `eop_breaker_state{dependency}`, `eop_breaker_transitions_total{dependency,to}` | gauge, counter | circuit breaker of the payment gateway / carrier: 0 closed, 1 half-open, 2 open |
 | `eop_consumer_handle_seconds{consumer,outcome}` | histogram | time per delivery |
 | `eop_outbox_published_total{schema}` | counter | rows relayed to JetStream |
@@ -568,16 +593,16 @@ they skip; CI sets `EOP_REQUIRE_DB=1` so a missing database fails the build inst
 | Saga | every transition including timeouts; ignored stale/duplicate events; a property test over 5,000 random sagas with duplicate and out-of-order replies (always terminates, compensates exactly what was done, never twice); a second property test over 5,000 sagas with arbitrarily delayed commands and replies and randomly firing deadlines, modelling the participants' tombstones (a cancelled order never holds stock, money or a shipment); a third over 5,000 sagas where customers cancel at random moments (an accepted cancel always ends CANCELLED; only terminal or compensating orders refuse one) |
 | Customer cancel | each state's compensations and reason, deadline, history and hooks; repeat and compensating requests change nothing; completed refused (`409`), unknown order; 12 concurrent cancels accept exactly one; end to end in `RESERVED` and `PAID` with the step still retrying (no money, stock or shipment kept), trace span and link, metrics, API validation, dashboard proxy |
 | Stuck orders | overdue / timed-out / idle classification and order, terminal and fresh orders excluded, limits, API parameter validation, dashboard join with pending dead letters |
-| Deadlines | scanner times out each state with the right compensations, batches with `SKIP LOCKED`, skips terminal and unexpired orders |
+| Deadlines | every forward command carries exactly the deadline stored on the order, compensations and events none; scanner times out each state with the right compensations, batches with `SKIP LOCKED`, skips terminal and unexpired orders |
 | Payment, shipping | refund before charge voids it and refuses the late charge without calling the gateway; refund finds and returns a capture the service never recorded; gateway void and carrier cancel semantics |
 | Inventory | reserve takes stock and replies; a re-sent command (new message id) answers the recorded outcome without taking stock twice; a rejected line rolls back the lines locked before it; release returns stock exactly once; release before reserve leaves a tombstone that refuses the late reserve; invalid quantities and unknown commands are permanent errors; 20 orders racing for the same SKUs in opposite line order never oversell and never deadlock |
 | DLQ store | the recorder is idempotent per DLQ stream sequence and takes ids from the envelope; replay publishes on the original subject with a fresh broker dedup id and resolves the row; a failed publish leaves it pending; replay and discard refuse resolved or missing dead letters; 8 concurrent replays publish once; list filters, limits and counts |
 | Outbox | only committed rows are relayed, in order; stop-and-resume on publish failure; pipelined publishing overlaps round trips, never exceeds its in-flight limit, stores a 500-message backlog in exact commit order in a real JetStream, and on a rejected or unsendable message marks only what the broker acknowledged and retries the failure before the unsent rest; `MaxInFlight=1` stays strict; one span per publish with the broker's verdict; NOTIFY wake-up; crash-after-publish republish de-duplicated by JetStream; only one of two relays active; retention cleanup |
 | Inbox | duplicates skipped; failed handlers leave no record; 8 concurrent duplicates processed once. Retention: only rows past the window are pruned, per schema, in batches; a row with a pending dead letter for its consumer is kept (and goes once the dead letter is resolved); a redelivery inside the window is still a duplicate after a prune; four replicas pruning at once delete every row exactly once; a replica yields while another holds the prune lock; `0` disables it; config refuses a window shorter than the stream's max age |
-| Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order; messages queued longer than the ack deadline are not redelivered; an outage longer than every retry together dead-letters nothing and lets only probes through; a message that always fails cannot keep the breaker open and still reaches the DLQ |
+| Consumer | ack, retry with backoff then success, DLQ after max attempts with headers, permanent errors, undecodable and panicking messages; workers run orders in parallel and keep each order's messages in order; messages queued longer than the ack deadline are not redelivered; an outage longer than every retry together dead-letters nothing and lets only probes through; a message that always fails cannot keep the breaker open and still reaches the DLQ; messages past their deadline are dropped without running the handler, during an outage without reaching the dependency, and after a failed last attempt without a dead letter (unless the error is permanent) |
 | Circuit breaker | on a fake clock (`testing/synctest`): failure ratio over the sliding window, declines and cancelled calls ignored, probe back-off and cap, one probe at a time in arrival order, abandoned waiters and probes that never call give their slot back, stale results ignored |
-| End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds; a gateway outage with 40 orders waiting, with and without the breaker, and one that outlasts the saga deadlines |
-| Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order. A third cancels half the orders at random moments (in every saga state). A fourth has breakers opening and probing throughout |
+| End to end | happy path (and its metrics), out of stock, unknown SKU, decline + release, shipping failure + refund + release, HTTP API and idempotency keys, gateway outage → DLQ → replay → completed, discard; a reserve, charge or booking stuck in the DLQ times out, compensates, and its replay is refused; a failing compensation is re-sent until it succeeds; a gateway outage with 40 orders waiting, with and without the breaker, and one that outlasts the saga deadlines (no customer is charged); replaying an expired charge does nothing |
+| Chaos | 60 concurrent random orders, 30% gateway and carrier failure, every message delivered twice: all orders terminal, stock conserved per SKU, reserved stock equals live reservations, no cancelled order keeps money or stock, every completed order has payment, stock and shipment, no duplicate reached the state machine. A second run with 400 ms deadlines and a quarter of the orders slowed down (about 15 time out mid-flight) checks the same invariants plus no shipment for a cancelled order, with late commands dropped and, on lagging clocks, handled. A third cancels half the orders at random moments (in every saga state). A fourth has breakers opening and probing throughout |
 | Metrics | hooks, route-pattern labels, `/metrics` output, scrape-time database gauges (and a broken database reported, not panicked on), alert rules and the Grafana dashboard only use exported metrics |
 | Tracing | propagation round trips (map and NATS headers), parent-based sampling, error status; the relay's publish span continues the enqueuing transaction's trace; the consumer's process span is a child of the producer; a whole saga (and a timed-out one) is one trace with no orphans; a DLQ replay continues the order's trace and links the operator's request; the dashboard forwards trace context |
 | Load generator | percentiles, a full run against a fake API, rate limiting, timeouts |
